@@ -1,0 +1,57 @@
+name: Device / Topology Compatibility Issue
+description: Report an unsupported device, missing LLDP/CDP/ARP neighbor links, or MIB/OID mapping errors.
+labels: ["compatibility", "mib"]
+body:
+  - type: input
+    id: device_model
+    attributes:
+      label: Device Brand, Model & Firmware
+      placeholder: e.g. MikroTik CRS328 (RouterOS 7.15)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: snmp_version
+    attributes:
+      label: SNMP Version
+      options:
+        - SNMPv2c
+        - SNMPv3
+        - SNMPv1
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: protocols
+    attributes:
+      label: Discovery Protocols Enabled on Device
+      options:
+        - label: LLDP
+        - label: CDP
+        - label: ARP / FDB (Bridge-MIB)
+        - label: Not sure
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What is mapping vs. missing?
+      description: Describe which devices, links, VLANs, or interfaces are appearing correctly and which are missing or inaccurate.
+    validations:
+      required: true
+
+  - type: textarea
+    id: snmp_data
+    attributes:
+      label: SNMP Walk / MIB Details
+      description: Paste any relevant snmpwalk output, sysObjectID, or LLDP/Bridge MIB details if available.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Home Assistant Debug Logs
+      render: text
+    validations:
+      required: false
