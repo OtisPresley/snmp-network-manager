@@ -147,17 +147,13 @@ Manually associates or unlinks a MAC endpoint with a specific Home Assistant Dev
 - **Endpoints show MAC addresses instead of names**: Ensure reverse DNS is configured on your local network/router or configure friendly names directly on the Home Assistant device registry entry.
 - **Duplicate nodes or ghost endpoints**: Check the integration Options to adjust `stale_days` (default: 30 days) or exclude specific MACs or subnets.
 
-### Reporting Issues & Discussions
-
-To report bugs or request features, please visit the **[GitHub Issues page](https://github.com/OtisPresley/snmp-network-manager/issues)**.
-
-For questions, ideas, and community help, join **[GitHub Discussions](https://github.com/OtisPresley/snmp-network-manager/discussions)**.
-
 ---
 
-## 🛣️ Roadmap & Changelog
+## 💬 Community & Project Links
 
-- Check the **[Changelog](https://github.com/OtisPresley/snmp-network-manager/blob/main/CHANGELOG.md)** for detailed release notes.
+- 💬 **[GitHub Discussions](https://github.com/OtisPresley/snmp-network-manager/discussions)**: Ask questions, share ideas, and join community discussions.
+- 🐞 **[GitHub Issues](https://github.com/OtisPresley/snmp-network-manager/issues)**: Report bugs or request features.
+- 📦 **[Changelog](https://github.com/OtisPresley/snmp-network-manager/blob/main/CHANGELOG.md)**: Full release notes and version history.
 
 ---
 
