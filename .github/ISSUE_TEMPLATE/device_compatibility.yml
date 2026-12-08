@@ -1,0 +1,47 @@
+name: Device / Topology Compatibility Issue
+description: Report an unsupported device, missing neighbor links, or topology/MIB mapping issues.
+labels: ["compatibility", "topology"]
+body:
+  - type: input
+    id: device_model
+    attributes:
+      label: Device Brand, Model & Firmware
+      placeholder: e.g. Cisco SG300-28 (Firmware 1.4.11.5), MikroTik RB5009
+    validations:
+      required: true
+
+  - type: dropdown
+    id: snmp_version
+    attributes:
+      label: SNMP Version
+      options:
+        - SNMPv2c
+        - SNMPv3
+        - SNMPv1
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What is working vs. not working?
+      description: Describe which devices, neighbor links (LLDP/CDP/ARP/FDB/UniFi), or port/speed attributes are missing or mapped incorrectly.
+    validations:
+      required: true
+
+  - type: textarea
+    id: snmp_data
+    attributes:
+      label: SNMP Walk / MIB Details
+      description: Paste any relevant snmpwalk output, sysObjectID, LLDP/CDP/FDB tables, or vendor MIB details if available.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Home Assistant Debug Logs
+      render: text
+    validations:
+      required: false
