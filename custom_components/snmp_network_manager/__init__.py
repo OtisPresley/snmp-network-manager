@@ -77,23 +77,25 @@ async def websocket_get_topology(
             
             for device in dev_reg.devices:
                 for conn in device.connections:
-                    if conn[1]:
-                        conn_val = conn[1].upper()
+                    if conn[1] is not None and conn[1] != "":
+                        conn_val = str(conn[1]).upper()
                         mac_to_device[normalize_mac(conn_val)] = device
                 for ident in device.identifiers:
-                    ident_val = ident[1].upper()
-                    mac_to_device[normalize_mac(ident_val)] = device
-                    if ident[0] == "snmp_switch_manager":
-                        name_to_switch[device.name.lower()] = device
+                    if ident[1] is not None and ident[1] != "":
+                        ident_val = str(ident[1]).upper()
+                        mac_to_device[normalize_mac(ident_val)] = device
+                    if ident[0] == "snmp_switch_manager" and device.name:
+                        name_to_switch[str(device.name).lower()] = device
                 if device.name:
-                    name_to_device[normalize_name(device.name)] = device
+                    name_to_device[normalize_name(str(device.name))] = device
             
             graph = snapshot.get("graph", {})
             nodes = graph.get("nodes", {})
             for node_id, node in nodes.items():
                 attrs = node.setdefault("attrs", {})
                 kind = node.get("kind")
-                mac = attrs.get("mac", "").upper()
+                raw_mac = attrs.get("mac")
+                mac = str(raw_mac).upper() if raw_mac is not None else ""
                 name = attrs.get("name")
                 
                 matching_device = None
