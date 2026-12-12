@@ -387,7 +387,7 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
     if normalized_mac:
         for dev in dev_reg.devices:
             for conn in dev.connections:
-                if conn[1] and conn[1].replace(":", "").replace("-", "").upper() == normalized_mac:
+                if conn[1] is not None and str(conn[1]).replace(":", "").replace("-", "").upper() == normalized_mac:
                     if is_hardware_integration_device(dev):
                         # Check name compatibility to prevent incorrect merges of roaming adapters
                         if name and dev.name:
@@ -400,7 +400,7 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
                                     continue
                         return _finalize_device(dev)
             for ident in dev.identifiers:
-                if ident[1] and ident[1].replace(":", "").replace("-", "").upper() == normalized_mac:
+                if ident[1] is not None and str(ident[1]).replace(":", "").replace("-", "").upper() == normalized_mac:
                     if is_hardware_integration_device(dev):
                         # Check name compatibility to prevent incorrect merges of roaming adapters
                         if name and dev.name:

@@ -480,6 +480,41 @@ class TestCorrelation(unittest.TestCase):
             arp = asyncio.run(self.hass.async_add_executor_job(read_local_arp))
             self.assertEqual(arp.get("AA:BB:CC:DD:EE:FF"), "10.0.12.50")
 
+    def test_non_string_identifiers_and_connections_do_not_crash(self):
+        import asyncio
+        from custom_components.snmp_network_manager import TopologyEngine, websocket_get_topology
+
+        int_dev = MockDevice(
+            id="int_dev",
+            name="Grandstream Switch",
+            connections=[("mac", 12345), ("mac", None)],
+            identifiers=[("other_domain", 999), ("snmp_switch_manager", None)],
+        )
+        self.dev_reg.devices = [int_dev]
+
+        # Should not raise AttributeError: 'int' object has no attribute 'upper'
+        matched = find_correlated_device(self.hass, "AA:BB:CC:DD:EE:FF", "10.0.12.99", "Grandstream")
+        self.assertIsNone(matched)
+
+        engine = MagicMock(spec=TopologyEngine)
+        engine.store = MagicMock()
+        async def _empty_load():
+            return {}
+        async def _last_snapshot():
+            return {
+                "graph": {
+                    "nodes": {
+                        "n1": {"kind": "device", "attrs": {"mac": 12345, "name": "Switch"}}
+                    }
+                }
+            }
+        engine.store.async_load = _empty_load
+        engine.get_last_snapshot = _last_snapshot
+        self.hass.data = {"snmp_network_manager": {"engine": engine}}
+        conn = MagicMock()
+        asyncio.run(websocket_get_topology(self.hass, conn, {"id": 1, "type": "snmp_network_manager/get_topology"}))
+        conn.send_result.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
