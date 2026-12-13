@@ -8,7 +8,13 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import DOMAIN
-from .topology import get_device_by_mac, format_friendly_name, get_device_config_entry_ids
+from .topology import (
+    format_friendly_name,
+    get_device_by_mac,
+    get_device_config_entry_ids,
+    normalize_mac,
+    normalize_name,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -18,20 +24,20 @@ _SWITCH_DEVICE_ID_CACHE: dict[str, str] = {}
 
 def _find_switch_device_id(hass: HomeAssistant, switch_name: str) -> str | None:
     """Find the device ID of the parent switch in the device registry with caching."""
-    if not switch_name or switch_name == "Unknown":
+    if not switch_name or str(switch_name) == "Unknown":
         return None
         
-    normalized_switch_name = switch_name.lower().replace("-", "").replace(" ", "").replace("_", "")
+    normalized_switch_name = normalize_name(switch_name)
     if normalized_switch_name in _SWITCH_DEVICE_ID_CACHE:
         return _SWITCH_DEVICE_ID_CACHE[normalized_switch_name]
         
     dev_reg = dr.async_get(hass)
     for dev in dev_reg.devices:
         if dev.name:
-            norm_name = dev.name.lower().replace("-", "").replace(" ", "").replace("_", "")
+            norm_name = normalize_name(dev.name)
             if normalized_switch_name == norm_name:
                 for identifier in dev.identifiers:
-                    if identifier[0] in ("snmp_switch_manager", "snmp_network_manager"):
+                    if identifier and identifier[0] in ("snmp_switch_manager", "snmp_network_manager"):
                         # Cache it
                         _SWITCH_DEVICE_ID_CACHE[normalized_switch_name] = dev.id
                         return dev.id
@@ -54,24 +60,24 @@ async def async_setup_entry(
         new_entities = []
         dev_reg = dr.async_get(hass)
         for dev in devices:
-            mac = dev["mac"].upper()
+            mac = str(dev["mac"]).upper()
             if mac in added_macs:
                 continue
             added_macs.add(mac)
             
             # Resolve name from registry to override old cached '10' names or generic IPs
-            name = dev.get("name") or mac
+            name = str(dev.get("name") or mac)
             device_entry = get_device_by_mac(dev_reg, mac)
                 
             if device_entry:
                 potential_name = device_entry.name_by_user or device_entry.name
-                if potential_name and not re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', potential_name):
-                    name = potential_name
+                if potential_name and not re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', str(potential_name)):
+                    name = str(potential_name)
                     
                 # We register the SNMP device tracker even if another tracker already tracks it.
                 
             if name == "10" or name == "192" or re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', name):
-                name = dev.get("name") or mac
+                name = str(dev.get("name") or mac)
                 
             dev["name"] = name
             new_entities.append(SnmpDeviceTracker(entry.entry_id, dev))
@@ -124,14 +130,14 @@ class SnmpDeviceTracker(TrackerEntity):
     def __init__(self, entry_id: str, device_info_dict: dict):
         """Initialize the tracker."""
         self._entry_id = entry_id
-        self._mac = device_info_dict["mac"].upper()
-        self._name = device_info_dict.get("name") or self._mac
-        self._ip = device_info_dict.get("ip", "Unknown")
-        self._switch_name = device_info_dict.get("switch_name", "Unknown")
-        self._port_name = device_info_dict.get("port_name", "Unknown")
+        self._mac = str(device_info_dict["mac"]).upper()
+        self._name = str(device_info_dict.get("name") or self._mac)
+        self._ip = str(device_info_dict.get("ip") or "Unknown")
+        self._switch_name = str(device_info_dict.get("switch_name") or "Unknown")
+        self._port_name = str(device_info_dict.get("port_name") or "Unknown")
         self._state = "home"
         
-        self._attr_unique_id = f"{entry_id}_tracker_{self._mac.replace(':', '').lower()}"
+        self._attr_unique_id = f"{entry_id}_tracker_{normalize_mac(self._mac).lower()}"
         self._attr_name = self._name
 
     @property
@@ -159,18 +165,21 @@ class SnmpDeviceTracker(TrackerEntity):
         """Link this entity to its device registry entry."""
         connections = {(dr.CONNECTION_NETWORK_MAC, self._mac.lower())}
         identifiers = {(DOMAIN, self._mac.lower())}
-        
-        info = dr.DeviceInfo(
+
+        switch_dev_id = _find_switch_device_id(self.hass, self._switch_name)
+        if switch_dev_id:
+            return dr.DeviceInfo(
+                connections=connections,
+                identifiers=identifiers,
+                name=self._name,
+                via_device_id=switch_dev_id,
+            )
+
+        return dr.DeviceInfo(
             connections=connections,
             identifiers=identifiers,
             name=self._name,
         )
-        
-        switch_dev_id = _find_switch_device_id(self.hass, self._switch_name)
-        if switch_dev_id:
-            info["via_device_id"] = switch_dev_id
-                    
-        return info
 
     async def async_added_to_hass(self) -> None:
         """Register dispatcher updates and sanitize registry name."""
@@ -186,10 +195,10 @@ class SnmpDeviceTracker(TrackerEntity):
                 dev_entries == [self._entry_id]
                 and all(ident[0] == DOMAIN for ident in device.identifiers)
             )
-            registry_name = device.name_by_user or device.name
+            registry_name = str(device.name_by_user or device.name or "")
             is_mac_name = not registry_name or bool(re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', registry_name))
             
-            if is_mac_name and self._name and not re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', self._name):
+            if is_mac_name and self._name and not re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', str(self._name)):
                 friendly_name = format_friendly_name(self._name)
                 if is_solely_owned:
                     _LOGGER.info("Updating registry device name from '%s' to '%s'", registry_name, friendly_name)
@@ -228,8 +237,9 @@ class SnmpDeviceTracker(TrackerEntity):
                     self._port_name = new_port
                     
                 if dev.get("name"):
-                    self._name = dev["name"]
-                    self._attr_name = dev["name"]
+                    dev_name_str = str(dev["name"])
+                    self._name = dev_name_str
+                    self._attr_name = dev_name_str
                     
                     # Update device registry name only if this integration created and solely owns the device
                     device = get_device_by_mac(dev_reg, self._mac)
@@ -240,18 +250,18 @@ class SnmpDeviceTracker(TrackerEntity):
                             and all(ident[0] == DOMAIN for ident in device.identifiers)
                         )
                         if is_solely_owned:
-                            registry_name = device.name_by_user or device.name
+                            registry_name = str(device.name_by_user or device.name or "")
                             is_mac_name = not registry_name or bool(re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', registry_name))
                             
                             if is_mac_name:
-                                if not re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', dev["name"]):
-                                    _LOGGER.info("Updating registry device name on state update from '%s' to '%s'", registry_name, dev["name"])
-                                    dev_reg.async_update_device(device.id, name=dev["name"])
-                            elif not device.name_by_user and dev["name"]:
+                                if not re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', dev_name_str):
+                                    _LOGGER.info("Updating registry device name on state update from '%s' to '%s'", registry_name, dev_name_str)
+                                    dev_reg.async_update_device(device.id, name=dev_name_str)
+                            elif not device.name_by_user and dev_name_str:
                                 # Verify new name is not a MAC or IP address
-                                is_mac_or_ip = bool(re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', dev["name"])) or dev["name"] == dev.get("ip")
+                                is_mac_or_ip = bool(re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', dev_name_str)) or dev_name_str == str(dev.get("ip") or "")
                                 if not is_mac_or_ip:
-                                    friendly_name = format_friendly_name(dev["name"])
+                                    friendly_name = format_friendly_name(dev_name_str)
                                     if friendly_name and friendly_name != device.name:
                                         _LOGGER.info(
                                             "Updating registry device name due to DNS change from '%s' to '%s'",

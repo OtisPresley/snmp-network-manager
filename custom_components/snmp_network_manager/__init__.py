@@ -77,26 +77,28 @@ async def websocket_get_topology(
             
             for device in dev_reg.devices:
                 for conn in device.connections:
-                    if conn[1] is not None and conn[1] != "":
-                        conn_val = str(conn[1]).upper()
-                        mac_to_device[normalize_mac(conn_val)] = device
+                    if len(conn) > 1 and conn[1] is not None:
+                        norm_conn = normalize_mac(conn[1])
+                        if norm_conn:
+                            mac_to_device[norm_conn] = device
                 for ident in device.identifiers:
-                    if ident[1] is not None and ident[1] != "":
-                        ident_val = str(ident[1]).upper()
-                        mac_to_device[normalize_mac(ident_val)] = device
-                    if ident[0] == "snmp_switch_manager" and device.name:
+                    if len(ident) > 1 and ident[1] is not None:
+                        norm_ident = normalize_mac(ident[1])
+                        if norm_ident:
+                            mac_to_device[norm_ident] = device
+                    if ident and ident[0] == "snmp_switch_manager" and device.name:
                         name_to_switch[str(device.name).lower()] = device
                 if device.name:
-                    name_to_device[normalize_name(str(device.name))] = device
+                    name_to_device[normalize_name(device.name)] = device
             
             graph = snapshot.get("graph", {})
             nodes = graph.get("nodes", {})
             for node_id, node in nodes.items():
                 attrs = node.setdefault("attrs", {})
                 kind = node.get("kind")
-                raw_mac = attrs.get("mac")
-                mac = str(raw_mac).upper() if raw_mac is not None else ""
+                mac = str(attrs.get("mac") or "").upper()
                 name = attrs.get("name")
+                name_str = str(name) if name is not None else ""
                 
                 matching_device = None
                 normalized_mac = normalize_mac(mac) if mac else ""
@@ -108,20 +110,20 @@ async def websocket_get_topology(
                         manual_dev = dev_reg.async_get(manual_device_id)
                         matching_device = get_primary_device(dev_reg, ent_reg, manual_dev)
                 else:
-                    if kind == "device" and attrs.get("integration") == "snmp_switch_manager" and name:
-                        matching_device = name_to_switch.get(name.lower())
+                    if kind == "device" and attrs.get("integration") == "snmp_switch_manager" and name_str:
+                        matching_device = name_to_switch.get(name_str.lower())
                     else:
-                        ip = attrs.get("ip", "Unknown")
-                        matching_device = find_correlated_device(hass, mac, ip, name)
+                        ip = str(attrs.get("ip") or "Unknown")
+                        matching_device = find_correlated_device(hass, mac, ip, name_str)
                 
                 if matching_device:
                     if matching_device.name_by_user:
-                        attrs["name"] = matching_device.name_by_user
+                        attrs["name"] = str(matching_device.name_by_user)
                     else:
-                        resolved_name = attrs.get("name") or name
-                        is_generic = not resolved_name or resolved_name == attrs.get("ip") or bool(re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', resolved_name))
+                        resolved_name = str(attrs.get("name") or name_str or "")
+                        is_generic = not resolved_name or resolved_name == str(attrs.get("ip") or "") or bool(re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', resolved_name))
                         if is_generic and matching_device.name:
-                            attrs["name"] = matching_device.name
+                            attrs["name"] = str(matching_device.name)
                     attrs["device_id"] = matching_device.id
                     
                     # Collect linked integrations (deduplicated by domain) for UI display
@@ -152,8 +154,8 @@ async def websocket_get_topology(
                             
                     if preferred_entity:
                         entity_state = hass.states.get(preferred_entity.entity_id)
-                        if entity_state and "ip" in entity_state.attributes:
-                            attrs["ip"] = entity_state.attributes["ip"]
+                        if entity_state and entity_state.attributes.get("ip"):
+                            attrs["ip"] = str(entity_state.attributes["ip"])
                                 
         except Exception as enrich_err:
             _LOGGER.error("[SNMP Network Map] Failed to enrich topology snapshot: %s", enrich_err)
@@ -337,8 +339,8 @@ async def websocket_link_device(
             target_device = None
             mac_norm = normalize_mac(mac)
             for dev in list(dev_reg.devices):
-                has_conn = any(c[1] and normalize_mac(c[1]) == mac_norm for c in dev.connections)
-                has_ident = any(i[0] == DOMAIN and i[1] and normalize_mac(i[1]) == mac_norm for i in dev.identifiers)
+                has_conn = any(len(c) > 1 and c[1] is not None and normalize_mac(c[1]) == mac_norm for c in dev.connections)
+                has_ident = any(len(i) > 1 and i[0] == DOMAIN and i[1] is not None and normalize_mac(i[1]) == mac_norm for i in dev.identifiers)
                 if has_conn or has_ident:
                     is_pure_snmp = dev.identifiers and all(ident[0] in (DOMAIN, "snmp_switch_manager") for ident in dev.identifiers)
                     if not is_pure_snmp:

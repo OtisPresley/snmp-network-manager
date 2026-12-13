@@ -21,7 +21,7 @@ function safeDimension(value, fallback) {
 class SnmpNetworkManagerCard extends HTMLElement {
   constructor() {
     super();
-    console.log("%c[SNMP Network Map] %cInitializing card bundle - Version 0.1.6", "color: #ff9800; font-weight: bold;", "color: default;");
+    console.log("%c[SNMP Network Map] %cInitializing card bundle - Version 0.1.7", "color: #ff9800; font-weight: bold;", "color: default;");
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._config = null;
@@ -1875,6 +1875,44 @@ class SnmpNetworkManagerCard extends HTMLElement {
     modal.onclick = (e) => { if (e.target === modal) { modal.style.display = 'none'; body.innerHTML = ''; } };
   }
 
+  _getNodeConnection(nodeId) {
+    let parentName = 'Unknown';
+    let portName = 'Unknown';
+    let type = '';
+    this._edges.forEach(edge => {
+      if (edge.src === edge.dst) return;
+      if (edge.dst === nodeId && edge.kind === 'lldp') {
+        const parent = this._nodes[edge.src];
+        if (parent) parentName = parent.attrs?.name || 'Unknown';
+        portName = edge.attrs?.local_port || edge.attrs?.port_name || edge.attrs?.bridge_port || 'Unknown';
+        type = edge.attrs?.type || type;
+      } else if (edge.src === nodeId && edge.kind === 'fdb') {
+        const parent = this._nodes[edge.dst];
+        if (parent) parentName = parent.attrs?.name || 'Unknown';
+        portName = edge.attrs?.bridge_port || 'Unknown';
+        type = edge.attrs?.type || type;
+      }
+    });
+    return { parentName, portName, type };
+  }
+
+  // Endpoint nodes (NICs) belonging to the same physical device: same linked HA device or same name.
+  _getSiblingNics(nodeId, node) {
+    if (node.kind === 'device') return [];
+    const normName = (n) => String(n || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const isMacLike = (n) => /^[0-9a-f]{12}$/.test(n);
+    const myName = normName(node.attrs?.name);
+    const myDev = node.attrs?.device_id;
+    const nameUsable = myName && myName !== 'unknown' && !isMacLike(myName);
+    return Object.entries(this._nodes || {})
+      .filter(([otherId, other]) => {
+        if (otherId === nodeId || other.kind === 'device') return false;
+        if (myDev && other.attrs?.device_id === myDev) return true;
+        return nameUsable && normName(other.attrs?.name) === myName;
+      })
+      .map(([otherId, other]) => ({ id: otherId, node: other }));
+  }
+
   _openDeviceDetailsCard(node, id) {
     const modal = this.shadowRoot.getElementById('modal');
     const body = this.shadowRoot.getElementById('modal-body');
@@ -1925,6 +1963,46 @@ class SnmpNetworkManagerCard extends HTMLElement {
         portName = edge.attrs?.bridge_port || 'Unknown';
       }
     });
+
+    // Multi-NIC grouping (wired + wireless / multiple MACs)
+    const stateRank = { up: 4, asleep: 3, away: 2, down: 1 };
+    const siblings = this._getSiblingNics(nodeId, node);
+    const nics = siblings.length > 0
+      ? [{ id: nodeId, node, current: true }, ...siblings].map(n => ({ ...n, conn: this._getNodeConnection(n.id) }))
+      : [];
+    if (nics.length > 0) {
+      const best = nics.reduce((acc, n) => {
+        const s = n.node.attrs?.state || 'down';
+        return (stateRank[s] || 0) > (stateRank[acc] || 0) ? s : acc;
+      }, 'down');
+      if (best === 'up') { stateLabel = 'Online'; stateClass = 'online'; }
+      else if (best === 'asleep') { stateLabel = 'Asleep'; stateClass = 'asleep'; }
+      else if (best === 'away') { stateLabel = 'Away'; stateClass = 'away'; }
+      else { stateLabel = 'Offline'; stateClass = 'offline'; }
+    }
+    const nicRowsHtml = nics.map((n, idx) => {
+      const nState = n.node.attrs?.state || 'down';
+      const nClass = nState === 'up' ? 'online' : (nState === 'down' ? 'offline' : nState);
+      const nLabel = nState === 'up' ? 'Online' : (nState === 'down' ? 'Offline' : nState.charAt(0).toUpperCase() + nState.slice(1));
+      const isWifi = n.conn.type === 'wifi' || n.node.attrs?.is_wireless;
+      const icon = isWifi ? '📶 Wi-Fi' : (n.conn.parentName === 'Unknown' ? '❔ Unknown' : '🔌 Wired');
+      return `
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; margin-bottom: 6px; border-radius: 6px; border: 1px solid ${n.current ? 'var(--primary-color)' : 'var(--divider-color)'}; background: ${n.current ? 'rgba(56,189,248,0.08)' : 'rgba(255,255,255,0.02)'}; font-size: 0.85rem;">
+          <span style="min-width: 70px; font-weight: bold;">${escapeHtml(icon)}</span>
+          <code style="flex: 1; min-width: 130px;">${escapeHtml(n.node.attrs?.mac || 'Unknown')}</code>
+          <span>${escapeHtml(n.node.attrs?.ip || 'Unknown')}</span>
+          <span class="details-badge ${escapeHtml(nClass)}" style="padding: 2px 6px; font-size: 0.7rem;">${escapeHtml(nLabel)}</span>
+          <span style="flex-basis: 100%; color: var(--secondary-text-color); font-size: 0.8rem;">${escapeHtml(n.conn.parentName)} - ${escapeHtml(n.conn.portName)}</span>
+          ${n.current
+            ? '<span style="font-size: 0.75rem; color: var(--primary-color);">Viewing</span>'
+            : `<button class="btn-view-nic" data-nic-index="${idx}" style="background: var(--primary-color); color: var(--text-primary-color); border: none; border-radius: 4px; padding: 2px 8px; font-size: 0.75rem; cursor: pointer;">View</button>`}
+        </div>`;
+    }).join('');
+    const nicSectionHtml = nics.length > 0 ? `
+        <div style="margin-bottom: 16px;">
+          <div style="font-weight: bold; font-size: 0.95rem; color: var(--primary-color); margin-bottom: 8px; border-bottom: 1px solid var(--divider-color); padding-bottom: 4px;">Network Interfaces (${nics.length})</div>
+          ${nicRowsHtml}
+        </div>` : '';
 
     let lastSeenStr = 'Never';
     if (node.attrs?.last_seen) {
@@ -2131,6 +2209,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
           <div class="details-title">${escapeHtml(name)}</div>
           <span class="details-badge ${stateClass}">${escapeHtml(stateLabel)}</span>
         </div>
+        ${nicSectionHtml}
         <table class="details-table">
           <tr>
             <td class="label-col">MAC Address</td>
@@ -2273,6 +2352,14 @@ class SnmpNetworkManagerCard extends HTMLElement {
         }
       };
     }
+
+    // Switch to another NIC of the same device
+    this.shadowRoot.querySelectorAll('.btn-view-nic').forEach(btn => {
+      btn.onclick = () => {
+        const target = nics[Number(btn.dataset.nicIndex)];
+        if (target) this._openDeviceDetailsCard(target.node, target.id);
+      };
+    });
 
     // Ping button handler
     const pingBtn = this.shadowRoot.getElementById('btn-ping');

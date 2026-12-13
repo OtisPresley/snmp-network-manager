@@ -1,9 +1,10 @@
 """Topology Engine for SNMP Network Manager."""
-import logging
-import time
-import socket
-import re
 import asyncio
+import ipaddress
+import logging
+import re
+import socket
+import time
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -14,11 +15,142 @@ from .const import DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 # OIDs
-OID_LLDP_REM_SYS_NAME = "1.0.8802.1.1.2.1.4.1.1.9"
-OID_FDB_PORT = "1.3.6.1.2.1.17.4.3.1.2" # dot1dTpFdbPort (Bridge-MIB)
-OID_Q_FDB_PORT = "1.3.6.1.2.1.17.7.1.2.2.1.2" # dot1qTpFdbPort (Q-BRIDGE-MIB)
-OID_ARP_MAC = "1.3.6.1.2.1.4.22.1.2" # ipNetToMediaPhysAddress (Index: if.IP, Val: MAC)
-OID_BASE_MAC = "1.3.6.1.2.1.17.1.1.0" # dot1dBaseBridgeAddress
+OID_IF_DESCR = "1.3.6.1.2.1.2.2.1.2"  # ifDescr (IF-MIB fallback for ifName)
+OID_IF_NAME = "1.3.6.1.2.1.31.1.1.1.1"  # ifName (ifXTable)
+OID_LLDP_LOC_PORT_ID = "1.0.8802.1.1.2.1.3.7.1.3"  # lldpLocPortId
+OID_LLDP_LOC_PORT_DESC = "1.0.8802.1.1.2.1.3.7.1.4"  # lldpLocPortDesc
+OID_LLDP_REM_CHASSIS_ID = "1.0.8802.1.1.2.1.4.1.1.5"  # lldpRemChassisId
+OID_LLDP_REM_SYS_NAME = "1.0.8802.1.1.2.1.4.1.1.9"  # lldpRemSysName
+OID_LLDP_REM_SYS_CAP_ENABLED = "1.0.8802.1.1.2.1.4.1.1.12"  # lldpRemSysCapEnabled
+OID_FDB_PORT = "1.3.6.1.2.1.17.4.3.1.2"  # dot1dTpFdbPort (Bridge-MIB)
+OID_Q_FDB_PORT = "1.3.6.1.2.1.17.7.1.2.2.1.2"  # dot1qTpFdbPort (Q-BRIDGE-MIB)
+OID_ARP_MAC = "1.3.6.1.2.1.4.22.1.2"  # ipNetToMediaPhysAddress (Index: if.IP, Val: MAC)
+OID_BASE_MAC = "1.3.6.1.2.1.17.1.1.0"  # dot1dBaseBridgeAddress
+OID_SYS_OBJECT_ID = "1.3.6.1.2.1.1.2.0"  # sysObjectID
+
+# Aruba Instant (AI-AP-MIB) Enterprise OIDs
+OID_ARUBA_ENTERPRISE_PREFIX = "1.3.6.1.4.1.14823."
+OID_ARUBA_AI_AP_MAC = "1.3.6.1.4.1.14823.2.3.3.1.2.1.1.1"
+OID_ARUBA_AI_AP_NAME = "1.3.6.1.4.1.14823.2.3.3.1.2.1.1.2"
+OID_ARUBA_AI_AP_IP = "1.3.6.1.4.1.14823.2.3.3.1.2.1.1.3"
+OID_ARUBA_AI_CLIENT_MAC = "1.3.6.1.4.1.14823.2.3.3.1.2.4.1.1"
+OID_ARUBA_AI_CLIENT_IP = "1.3.6.1.4.1.14823.2.3.3.1.2.4.1.3"
+OID_ARUBA_AI_CLIENT_AP_IP = "1.3.6.1.4.1.14823.2.3.3.1.2.4.1.4"
+OID_ARUBA_AI_CLIENT_NAME = "1.3.6.1.4.1.14823.2.3.3.1.2.4.1.5"
+
+MAX_SNMP_CONCURRENCY_PER_DEVICE = 4
+FDB_EMPTY_THRESHOLD = 3
+FDB_RETRY_INTERVAL_POLLS = 10
+
+
+def is_aruba_instant_device(sys_descr, sys_object_id=None) -> bool:
+    """Return True if sysDescr or sysObjectID identifies an Aruba Instant AP/VC."""
+    if sys_object_id is not None and not isinstance(sys_object_id, bool):
+        oid_str = str(sys_object_id).strip().lstrip(".")
+        if oid_str.startswith(OID_ARUBA_ENTERPRISE_PREFIX):
+            return True
+    if sys_descr is not None and not isinstance(sys_descr, bool):
+        descr_lower = str(sys_descr).lower()
+        if "aruba" in descr_lower or "aos-8" in descr_lower or "aos-10" in descr_lower:
+            return True
+    return False
+
+
+def _oid_suffix(oid_str: str, base_oid: str) -> str | None:
+    """Return the suffix after base_oid + '.' (handling optional leading dots)."""
+    clean_oid = str(oid_str or "").strip().lstrip(".")
+    clean_base = base_oid.lstrip(".") + "."
+    if clean_oid.startswith(clean_base):
+        return clean_oid[len(clean_base):]
+    return None
+
+
+def parse_aruba_instant_tables(
+    ap_macs,
+    ap_names,
+    ap_ips,
+    client_macs,
+    client_ips,
+    client_ap_ips,
+    client_names,
+) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Parse Aruba Instant AI-AP-MIB AP and wireless client tables.
+
+    Returns:
+        (aruba_aps_by_ip, aruba_clients_by_clean_mac)
+    """
+    ap_rows: dict[str, dict] = {}
+    for oid_str, val in ap_macs or []:
+        sfx = _oid_suffix(oid_str, OID_ARUBA_AI_AP_MAC)
+        if sfx:
+            mac = parse_mac(val)
+            if mac:
+                ap_rows.setdefault(sfx, {})["mac"] = mac
+    for oid_str, val in ap_names or []:
+        sfx = _oid_suffix(oid_str, OID_ARUBA_AI_AP_NAME)
+        if sfx and val is not None:
+            name = str(val).strip()
+            if name:
+                ap_rows.setdefault(sfx, {})["name"] = name
+    for oid_str, val in ap_ips or []:
+        sfx = _oid_suffix(oid_str, OID_ARUBA_AI_AP_IP)
+        if sfx:
+            ip = parse_ip(val)
+            if ip:
+                ap_rows.setdefault(sfx, {})["ip"] = ip
+
+    aruba_aps: dict[str, dict] = {}
+    for row in ap_rows.values():
+        if row.get("ip"):
+            aruba_aps[row["ip"]] = row
+
+    client_rows: dict[str, dict] = {}
+    for oid_str, val in client_macs or []:
+        sfx = _oid_suffix(oid_str, OID_ARUBA_AI_CLIENT_MAC)
+        if sfx:
+            mac = parse_mac(val)
+            if mac:
+                client_rows.setdefault(sfx, {})["mac"] = mac
+    for oid_str, val in client_ips or []:
+        sfx = _oid_suffix(oid_str, OID_ARUBA_AI_CLIENT_IP)
+        if sfx:
+            ip = parse_ip(val)
+            if ip and ip != "0.0.0.0":
+                client_rows.setdefault(sfx, {})["ip"] = ip
+    for oid_str, val in client_ap_ips or []:
+        sfx = _oid_suffix(oid_str, OID_ARUBA_AI_CLIENT_AP_IP)
+        if sfx:
+            ap_ip = parse_ip(val)
+            if ap_ip and ap_ip != "0.0.0.0":
+                client_rows.setdefault(sfx, {})["ap_ip"] = ap_ip
+    for oid_str, val in client_names or []:
+        sfx = _oid_suffix(oid_str, OID_ARUBA_AI_CLIENT_NAME)
+        if sfx and val is not None:
+            cname = str(val).strip()
+            if cname and cname.lower() != "unknown":
+                client_rows.setdefault(sfx, {})["name"] = cname
+
+    aruba_clients: dict[str, dict] = {}
+    for sfx, row in client_rows.items():
+        mac = row.get("mac")
+        if not mac:
+            # Fallback: decode 6-octet client MAC from the OID index suffix
+            parts = sfx.split(".")
+            if len(parts) == 6:
+                try:
+                    octets = [int(p) for p in parts]
+                    if all(0 <= o <= 255 for o in octets):
+                        mac = ":".join(f"{o:02X}" for o in octets)
+                        row["mac"] = mac
+                except ValueError:
+                    pass
+        if not mac or not row.get("ap_ip"):
+            continue
+        clean_mac = normalize_mac(mac)
+        if len(clean_mac) == 12:
+            aruba_clients[clean_mac] = row
+
+    return aruba_aps, aruba_clients
 
 _DNS_CACHE = {}
 _DNS_CACHE_TTL = 3600  # 1 hour
@@ -26,18 +158,22 @@ _DNS_CACHE_TTL = 3600  # 1 hour
 STORAGE_KEY = "snmp_network_topology_db"
 STORAGE_VERSION = 1
 
-def normalize_mac(mac: str) -> str:
-    """Normalize a MAC address string by stripping delimiters and uppercasing."""
-    if not mac:
+def normalize_mac(mac) -> str:
+    """Normalize a MAC address or identifier by stripping delimiters and uppercasing."""
+    if mac is None or isinstance(mac, bool):
         return ""
-    return mac.replace(":", "").replace("-", "").upper()
+    s = str(mac).strip()
+    if not s:
+        return ""
+    return s.replace(":", "").replace("-", "").upper()
 
-def is_access_point_name(name: str) -> bool:
+def is_access_point_name(name) -> bool:
     """Check if a device name indicates an access point."""
-    if not name:
+    if not name or isinstance(name, bool):
         return False
-    norm = name.lower()
-    return norm.startswith("ap ") or norm == "ap" or name.startswith("AP") or norm.startswith("ap-") or norm.startswith("ap_")
+    s = str(name)
+    norm = s.lower()
+    return norm.startswith("ap ") or norm == "ap" or s.startswith("AP") or norm.startswith("ap-") or norm.startswith("ap_")
 
 def extract_ip_from_entities(hass: HomeAssistant, entities: list) -> str | None:
     """Extract primary IP address from entity state attributes if available."""
@@ -45,27 +181,33 @@ def extract_ip_from_entities(hass: HomeAssistant, entities: list) -> str | None:
         state_val = hass.states.get(ent.entity_id)
         if state_val:
             ip_attr = state_val.attributes.get("ip") or state_val.attributes.get("ip_address") or state_val.attributes.get("host")
-            if ip_attr and ip_attr != "Unknown":
-                return ip_attr
+            if ip_attr and str(ip_attr) != "Unknown":
+                return str(ip_attr)
     return None
 
-def normalize_name(name):
+def normalize_name(name) -> str:
     """Normalize names for comparison."""
-    if not name:
+    if name is None or isinstance(name, bool):
         return ""
-    return re.sub(r'[^a-z0-9]', '', name.lower())
+    s = str(name)
+    if not s:
+        return ""
+    return re.sub(r'[^a-z0-9]', '', s.lower())
 
-def format_friendly_name(n: str) -> str:
+def format_friendly_name(n) -> str:
     """Format a friendly name from a host or domain name."""
-    if not n:
+    if n is None or isinstance(n, bool):
         return ""
-    if re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', n):
-        return n.upper()
-    if "-" in n or "_" in n or n.islower():
-        formatted = n.replace("-", " ").replace("_", " ").title()
+    s = str(n)
+    if not s:
+        return ""
+    if re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', s):
+        return s.upper()
+    if "-" in s or "_" in s or s.islower():
+        formatted = s.replace("-", " ").replace("_", " ").title()
         formatted = re.sub(r"([A-Za-z])'S\b", r"\1's", formatted)
         return formatted
-    return n
+    return s
 
 def is_ip_address(s: str) -> bool:
     """Check if a string is a standard IPv4 address."""
@@ -77,8 +219,15 @@ def to_bytes(val) -> bytes:
     """Safely convert any type to bytes for MAC address parsing in Python 3."""
     if val is None:
         return b""
-    if isinstance(val, bytes):
-        return val
+    if hasattr(val, "asOctets"):
+        try:
+            raw = val.asOctets()
+            if isinstance(raw, (bytes, bytearray)):
+                return bytes(raw)
+        except Exception:
+            pass
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val)
     if isinstance(val, str):
         return bytes([ord(c) for c in val])
     if isinstance(val, (list, tuple)):
@@ -89,41 +238,105 @@ def to_bytes(val) -> bytes:
         return b""
 
 def parse_mac(val) -> str:
-    """Parse a MAC address from various SNMP formats."""
-    if not val:
+    """Parse a MAC address from various SNMP and PySNMP formats."""
+    if val is None or isinstance(val, (bool, int)):
         return ""
-    if isinstance(val, bytes):
+    if hasattr(val, "asOctets"):
+        try:
+            raw = val.asOctets()
+            if isinstance(raw, (bytes, bytearray)):
+                if len(raw) == 6:
+                    return ":".join([f"{b:02X}" for b in raw])
+                val = raw.decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+    elif isinstance(val, (bytes, bytearray)):
         if len(val) == 6:
             return ":".join([f"{b:02X}" for b in val])
         try:
             val = val.decode("utf-8", errors="ignore")
         except Exception:
             pass
-            
-    val_str = str(val).strip()
+
+    raw_str = str(val)
+    if not raw_str:
+        return ""
+    val_str = raw_str.strip()
+    if val_str.lower().startswith("0x"):
+        val_str = val_str[2:]
     cleaned = re.sub(r'[^A-Fa-f0-9]', '', val_str)
     if len(cleaned) == 12:
         return ":".join([cleaned[i:i+2].upper() for i in range(0, 12, 2)])
-        
-    try:
-        char_bytes = bytes([ord(c) for c in val_str])
-        if len(char_bytes) == 6:
+
+    if len(raw_str) == 6:
+        try:
+            char_bytes = bytes([ord(c) for c in raw_str])
             return ":".join([f"{b:02X}" for b in char_bytes])
-    except Exception:
-        pass
-        
+        except Exception:
+            pass
+
+    return ""
+
+
+def parse_ip(val) -> str:
+    """Parse an IPv4 address from PySNMP IpAddress, 4-byte OctetString/bytes, or string."""
+    if val is None or isinstance(val, (bool, int)):
+        return ""
+    if hasattr(val, "asOctets"):
+        try:
+            raw = val.asOctets()
+            if isinstance(raw, (bytes, bytearray)) and len(raw) == 4:
+                candidate = ".".join(str(b) for b in raw)
+                ipaddress.ip_address(candidate)
+                return candidate
+        except Exception:
+            pass
+    if hasattr(val, "prettyPrint"):
+        try:
+            pp = str(val.prettyPrint()).strip()
+            if is_ip_address(pp):
+                ipaddress.ip_address(pp)
+                return pp
+        except Exception:
+            pass
+    if isinstance(val, (bytes, bytearray)):
+        if len(val) == 4:
+            candidate = ".".join(str(b) for b in val)
+            try:
+                ipaddress.ip_address(candidate)
+                return candidate
+            except ValueError:
+                return ""
+        val = val.decode("utf-8", errors="ignore")
+
+    raw_str = str(val)
+    val_str = raw_str.strip()
+    if is_ip_address(val_str):
+        try:
+            ipaddress.ip_address(val_str)
+            return val_str
+        except ValueError:
+            return ""
+    if len(raw_str) == 4:
+        try:
+            raw4 = bytes([ord(c) for c in raw_str])
+            candidate = ".".join(str(b) for b in raw4)
+            ipaddress.ip_address(candidate)
+            return candidate
+        except Exception:
+            pass
     return ""
 
 
 def get_device_by_mac(dev_reg: dr.DeviceRegistry, mac: str) -> dr.DeviceEntry | None:
     """Find a device entry by MAC connection without using deprecated async_get_device."""
-    if not mac:
+    clean_mac = normalize_mac(mac)
+    if not clean_mac:
         return None
-    clean_mac = mac.replace(":", "").replace("-", "").upper()
     for dev in dev_reg.devices:
         for c_type, c_val in dev.connections:
-            if c_type == dr.CONNECTION_NETWORK_MAC and c_val:
-                if c_val.replace(":", "").replace("-", "").upper() == clean_mac:
+            if c_type == dr.CONNECTION_NETWORK_MAC and c_val is not None:
+                if normalize_mac(c_val) == clean_mac:
                     return dev
     return None
 
@@ -234,9 +447,9 @@ def is_access_point_device(dev) -> bool:
     """Determine if a Home Assistant device entry represents a wireless access point."""
     if not dev:
         return False
-    model = (dev.model or "").lower()
-    manuf = (dev.manufacturer or "").lower()
-    name = (dev.name_by_user or dev.name or "").lower()
+    model = str(dev.model or "").lower()
+    manuf = str(dev.manufacturer or "").lower()
+    name = str(dev.name_by_user or dev.name or "").lower()
 
     # Generic keywords indicating access point or wireless mesh node
     ap_keywords = [
@@ -246,9 +459,13 @@ def is_access_point_device(dev) -> bool:
     if any(k in model or k in name or k in manuf for k in ap_keywords):
         return True
 
-    # Word-boundary check for standalone "ap" or common AP prefixes (eap, uap, wap, etc.)
-    words = set(re.findall(r'[a-z0-9]+', f"{model} {name}"))
-    if any(w in words for w in ("ap", "eap", "uap", "wap", "aimesh", "deco", "orbi")):
+    combined = f"{model} {name}"
+    # Word-boundary check for standalone "ap"/"iap" or common AP prefixes (eap, uap, wap, etc.)
+    words = set(re.findall(r'[a-z0-9]+', combined))
+    if any(w in words for w in ("ap", "iap", "eap", "uap", "wap", "aimesh", "deco", "orbi")):
+        return True
+
+    if re.search(r'\b(?:i?ap|eap|uap|wap)\d{2,4}\b', combined):
         return True
 
     return False
@@ -256,7 +473,7 @@ def is_access_point_device(dev) -> bool:
 
 def is_switch_device(name: str, sys_descr: str, dev) -> bool:
     """Determine if a device is a switch (and therefore not a primary gateway)."""
-    name_lower = name.lower() if name else ""
+    name_lower = str(name).lower() if name else ""
     if "switch" in name_lower or "stack" in name_lower:
         return True
 
@@ -266,9 +483,9 @@ def is_switch_device(name: str, sys_descr: str, dev) -> bool:
             return True
 
     if dev:
-        model = dev.model.lower() if dev.model else ""
-        manuf = dev.manufacturer.lower() if dev.manufacturer else ""
-        dev_n = dev.name.lower() if dev.name else ""
+        model = str(dev.model).lower() if dev.model else ""
+        manuf = str(dev.manufacturer).lower() if dev.manufacturer else ""
+        dev_n = str(dev.name).lower() if dev.name else ""
         if "switch" in model or "switch" in manuf or "switch" in dev_n:
             return True
 
@@ -289,6 +506,23 @@ def is_hardware_integration_device(dev) -> bool:
     return any(ident[0] not in ignored for ident in idents)
 
 
+def has_conflicting_mac(dev, normalized_mac: str) -> bool:
+    """Return True if dev has explicit MAC connection(s) and none match normalized_mac.
+
+    Prevents a secondary NIC on a multi-NIC endpoint (e.g. an unplugged wired
+    dock MAC) from cross-binding by name or IP to an HA device_tracker bound to
+    a different NIC's MAC address.
+    """
+    if not normalized_mac or not dev:
+        return False
+    dev_macs = {
+        normalize_mac(c_val)
+        for c_type, c_val in getattr(dev, "connections", ())
+        if c_type == dr.CONNECTION_NETWORK_MAC and c_val is not None and normalize_mac(c_val)
+    }
+    return bool(dev_macs) and normalized_mac not in dev_macs
+
+
 def get_name_words(val: str) -> set:
     """Extract lowercase alphanumeric word tokens of length >= 2 from a name."""
     if not val:
@@ -299,12 +533,10 @@ def get_name_words(val: str) -> set:
 
 def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
     """Find a matching Home Assistant device for an SNMP endpoint."""
-    from homeassistant.helpers import device_registry as dr, entity_registry as er
-    
     dev_reg = dr.async_get(hass)
     ent_reg = er.async_get(hass)
     
-    normalized_mac = mac.replace(":", "").replace("-", "").upper() if mac else ""
+    normalized_mac = normalize_mac(mac)
     
     def _has_rich_entities(device_id):
         if not device_id or not ent_reg:
@@ -335,14 +567,14 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
         for dev in dev_reg.devices:
             dev_name = dev.name_by_user or dev.name
             if dev_name and normalize_name(dev_name) == t_name:
-                if is_hardware_integration_device(dev):
+                if is_hardware_integration_device(dev) and not has_conflicting_mac(dev, normalized_mac):
                     if not require_rich or _has_rich_entities(dev.id):
                         return dev
 
         if not is_roam:
             # 4b. Manufacturer match + name containment (e.g. node 'WaterGuru' and dev 'WaterGuru Pool', manuf 'WaterGuru')
             for dev in dev_reg.devices:
-                if not is_hardware_integration_device(dev):
+                if not is_hardware_integration_device(dev) or has_conflicting_mac(dev, normalized_mac):
                     continue
                 manuf = normalize_name(dev.manufacturer)
                 dev_name = dev.name_by_user or dev.name
@@ -354,7 +586,7 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
             # 4c. Multi-word token subset match (e.g. dev 'Front Door' [2 words] in node 'Front Door Lock' [3 words])
             fuzzy_matches = []
             for dev in dev_reg.devices:
-                if not is_hardware_integration_device(dev):
+                if not is_hardware_integration_device(dev) or has_conflicting_mac(dev, normalized_mac):
                     continue
                 dev_name = dev.name_by_user or dev.name
                 dev_words = get_name_words(dev_name)
@@ -387,7 +619,7 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
     if normalized_mac:
         for dev in dev_reg.devices:
             for conn in dev.connections:
-                if conn[1] is not None and str(conn[1]).replace(":", "").replace("-", "").upper() == normalized_mac:
+                if len(conn) > 1 and conn[1] is not None and normalize_mac(conn[1]) == normalized_mac:
                     if is_hardware_integration_device(dev):
                         # Check name compatibility to prevent incorrect merges of roaming adapters
                         if name and dev.name:
@@ -400,7 +632,7 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
                                     continue
                         return _finalize_device(dev)
             for ident in dev.identifiers:
-                if ident[1] is not None and str(ident[1]).replace(":", "").replace("-", "").upper() == normalized_mac:
+                if len(ident) > 1 and ident[1] is not None and normalize_mac(ident[1]) == normalized_mac:
                     if is_hardware_integration_device(dev):
                         # Check name compatibility to prevent incorrect merges of roaming adapters
                         if name and dev.name:
@@ -416,9 +648,9 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
     # 2. Search by Entity Registry unique_id containing the MAC (other integrations)
     if normalized_mac:
         for entity in ent_reg.entities.values():
-            if entity.platform != "snmp_network_manager" and entity.unique_id:
-                uniq = entity.unique_id.replace(":", "").replace("-", "").upper()
-                if normalized_mac in uniq:
+            if entity.platform != "snmp_network_manager" and entity.unique_id is not None:
+                uniq = normalize_mac(entity.unique_id)
+                if uniq and normalized_mac in uniq:
                     if entity.device_id:
                         dev = dev_reg.async_get(entity.device_id)
                         if dev and is_hardware_integration_device(dev):
@@ -434,23 +666,23 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
                             return _finalize_device(dev)
 
     # 3. Search by IP address
-    ip_to_search = ip if (ip and ip != "Unknown") else None
+    ip_to_search = str(ip) if (ip and str(ip) != "Unknown") else None
                 
     if ip_to_search:
         # Scan states for matching IP (either state value or attributes)
         for state in hass.states.async_all():
-            is_match = state.state == ip_to_search
+            is_match = str(state.state) == ip_to_search
             
             if not is_match:
                 ip_attr = state.attributes.get("ip") or state.attributes.get("ip_address") or state.attributes.get("host")
-                if ip_attr == ip_to_search:
+                if ip_attr is not None and str(ip_attr) == ip_to_search:
                     is_match = True
                     
             if is_match:
                 entry = ent_reg.async_get(state.entity_id)
                 if entry and entry.device_id:
                     dev = dev_reg.async_get(entry.device_id)
-                    if dev and is_hardware_integration_device(dev):
+                    if dev and is_hardware_integration_device(dev) and not has_conflicting_mac(dev, normalized_mac):
                         return _finalize_device(dev)
 
     # 4. Search by normalized name match
@@ -462,7 +694,7 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
         # 5. Dynamic heuristic: match normalized identifier value substring inside normalized SNMP name
         target_name = normalize_name(name)
         for dev in dev_reg.devices:
-            if not is_hardware_integration_device(dev):
+            if not is_hardware_integration_device(dev) or has_conflicting_mac(dev, normalized_mac):
                 continue
             for ident in dev.identifiers:
                 domain_name = ident[0]
@@ -493,9 +725,9 @@ def resolve_device_state(hass: HomeAssistant, matching_device, dev_entities, cur
     is_laptop_tablet = False
     is_portable = "mobile_app" in integrations
 
-    dev_model = (matching_device.model or "").lower()
-    dev_mfg = (matching_device.manufacturer or "").lower()
-    dev_name_lower = (matching_device.name_by_user or matching_device.name or "").lower()
+    dev_model = str(matching_device.model or "").lower()
+    dev_mfg = str(matching_device.manufacturer or "").lower()
+    dev_name_lower = str(matching_device.name_by_user or matching_device.name or "").lower()
 
     mobile_keywords = ["phone", "iphone", "android", "mobile", "watch", "pixel", "galaxy"]
     portable_stationary_keywords = ["tablet", "ipad", "laptop", "macbook", "notebook", "chromebook", "surface", "kindle", "e-reader"]
@@ -578,13 +810,13 @@ def resolve_device_state(hass: HomeAssistant, matching_device, dev_entities, cur
 
         # 2. Mobile App Wi-Fi and Cellular Connection Sensors
         if "wi_fi_connection" in ent_id_lower or ent_id_lower.endswith("_ssid") or "wifi_connection" in ent_id_lower:
-            val = st.strip().lower() if st else ""
+            val = str(st).strip().lower() if st is not None else ""
             if val and val not in ("<not connected>", "not connected", "disconnected", "unavailable", "unknown", "none", "off"):
                 wifi_connected = True
             elif val in ("<not connected>", "not connected", "disconnected"):
                 wifi_disconnected = True
         elif "network_type" in ent_id_lower:
-            val = st.strip().lower() if st else ""
+            val = str(st).strip().lower() if st is not None else ""
             if val == "cellular":
                 is_on_cellular = True
             elif val == "wifi":
@@ -660,6 +892,57 @@ def read_local_arp() -> dict:
         pass
     return mac_to_ip
 
+def resolve_lldp_local_port(
+    local_port: int,
+    lldp_loc_port_id: dict[int, str],
+    lldp_loc_port_desc: dict[int, str],
+    ifname_map: dict[int, str],
+    ifdescr_map: dict[int, str],
+    baseport_map: dict[int, int],
+) -> tuple[str, str, int | None]:
+    """Resolve an LLDP local port number to (port_key, display_name, if_index).
+
+    On enterprise switches (e.g. Cisco IOS-XE), lldpRemLocalPortNum indexes
+    lldpLocPortTable (1..28) rather than ifIndex (10101..10128). Resolving via
+    lldpLocPortId/lldpLocPortDesc and dot1dBasePortIfIndex ensures LLDP and FDB
+    use the exact same physical interface name.
+    """
+    name_to_ifidx: dict[str, int] = {}
+    for idx, pname in ifname_map.items():
+        if pname:
+            name_to_ifidx.setdefault(pname.strip().lower(), idx)
+    for idx, pdesc in ifdescr_map.items():
+        if pdesc:
+            name_to_ifidx.setdefault(pdesc.strip().lower(), idx)
+
+    loc_id = (lldp_loc_port_id.get(local_port) or "").strip()
+    loc_desc = (lldp_loc_port_desc.get(local_port) or "").strip()
+
+    for candidate in (loc_id, loc_desc):
+        if candidate:
+            matched_idx = name_to_ifidx.get(candidate.lower())
+            if matched_idx is not None:
+                resolved = ifname_map.get(matched_idx) or candidate
+                return resolved, resolved, matched_idx
+
+    bp_if_idx = baseport_map.get(local_port)
+    if bp_if_idx is not None and bp_if_idx in ifname_map:
+        resolved = ifname_map[bp_if_idx]
+        return resolved, resolved, bp_if_idx
+
+    if local_port in ifname_map:
+        resolved = ifname_map[local_port]
+        return resolved, resolved, local_port
+
+    if loc_id and not re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', loc_id):
+        return loc_id, loc_id, None
+
+    if loc_desc:
+        return loc_desc, loc_desc, None
+
+    return str(local_port), f"Port {local_port}", None
+
+
 class TopologyEngine:
     """Manages topology discovery and graph construction."""
 
@@ -669,6 +952,8 @@ class TopologyEngine:
         self.entry_id = entry_id
         self.store = Store(hass, STORAGE_VERSION, STORAGE_KEY)
         self.unsupported_fdb_devices = set()
+        self._fdb_empty_counts: dict[str, int] = {}
+        self._fdb_skip_counts: dict[str, int] = {}
         self.last_api_request_time = 0
 
     async def _async_resolve_dns(self, ip: str, mac_to_name: dict, mac_upper: str) -> str:
@@ -745,8 +1030,9 @@ class TopologyEngine:
         stored_data = await self.store.async_load() or {}
         raw_mappings = stored_data.get("manual_device_mappings", {})
         self.manual_device_mappings = {
-            k.replace(":", "").replace("-", "").upper(): v
+            normalize_mac(k): v
             for k, v in raw_mappings.items()
+            if normalize_mac(k)
         }
         
         dev_reg = dr.async_get(self.hass)
@@ -768,8 +1054,10 @@ class TopologyEngine:
                     break
             if is_switch:
                 for conn_type, conn_val in dev.connections:
-                    if conn_type == dr.CONNECTION_NETWORK_MAC:
-                        known_macs.add(conn_val.upper())
+                    if conn_type == dr.CONNECTION_NETWORK_MAC and conn_val is not None:
+                        parsed_conn_mac = parse_mac(conn_val) or str(conn_val).upper()
+                        if parsed_conn_mac:
+                            known_macs.add(parsed_conn_mac)
         
         # Fallback MAC-to-IP from host's ARP table /proc/net/arp
         if self.hass:
@@ -858,9 +1146,9 @@ class TopologyEngine:
                             matching_dev = dev
                             nodes[switch_id]["attrs"]["device_id"] = dev.id
                             
-                            dev_model = (dev.model or "").lower()
-                            dev_manuf = (dev.manufacturer or "").lower()
-                            dev_name = (dev.name or "").lower()
+                            dev_model = str(dev.model or "").lower()
+                            dev_manuf = str(dev.manufacturer or "").lower()
+                            dev_name = str(dev.name or "").lower()
 
                             # Check if this device registry entry suggests it's an AP
                             if is_access_point_device(dev):
@@ -880,10 +1168,8 @@ class TopologyEngine:
             # Check if this switch/device is actually a gateway dynamically
             is_gateway = False
             try:
-                import ipaddress
-                
                 # Check 1: Check client name
-                name_lower = name.lower()
+                name_lower = str(name).lower()
                 if "gateway" in name_lower or "router" in name_lower or "firewall" in name_lower:
                     is_gateway = True
                     
@@ -912,20 +1198,16 @@ class TopologyEngine:
                                 pass
                         
                         # 3b. Fallback: Parse IP from the value itself
-                        if not is_gateway and val:
-                            try:
-                                val_str = None
-                                if isinstance(val, bytes) and len(val) == 4:
-                                    val_str = ".".join(str(b) for b in val)
-                                else:
-                                    val_str = str(val).strip()
-                                if val_str:
+                        if not is_gateway and val is not None:
+                            val_str = parse_ip(val)
+                            if val_str:
+                                try:
                                     ip_obj = ipaddress.ip_address(val_str)
                                     if not ip_obj.is_private and not ip_obj.is_loopback and not ip_obj.is_link_local and not ip_obj.is_unspecified and not ip_obj.is_multicast:
                                         is_gateway = True
                                         break
-                            except ValueError:
-                                continue
+                                except ValueError:
+                                    continue
 
                 # Check 4: SNMP ipForwarding OID (1 = forwarding/router)
                 if not is_gateway:
@@ -945,34 +1227,90 @@ class TopologyEngine:
             else:
                 nodes[switch_id]["attrs"]["is_gateway"] = False
             
-            # Fetch ifName to map ifIndex to physical name
+            # Fetch ifName (with ifDescr fallback) to map ifIndex to physical name
             ifname_map = {}
             ifnames = data.get("if_names") or []
             for oid_str, val in ifnames:
                 parts = oid_str.split(".")
                 if parts:
-                    idx = int(parts[-1])
-                    ifname_map[idx] = str(val).strip()
-                
+                    try:
+                        idx = int(parts[-1])
+                        val_str = str(val).strip()
+                        if val_str:
+                            ifname_map[idx] = val_str
+                    except ValueError:
+                        continue
+
+            ifdescr_map = {}
+            ifdescrs = data.get("if_descrs") or []
+            for oid_str, val in ifdescrs:
+                parts = oid_str.split(".")
+                if parts:
+                    try:
+                        idx = int(parts[-1])
+                        val_str = str(val).strip()
+                        if val_str:
+                            ifdescr_map[idx] = val_str
+                            if idx not in ifname_map:
+                                ifname_map[idx] = val_str
+                    except ValueError:
+                        continue
+
             # Fetch interface speeds
             ifspeed_map = {}
             ifhighspeeds = data.get("if_highspeeds") or []
             for oid_str, val in ifhighspeeds:
                 parts = oid_str.split(".")
                 if parts:
-                    idx = int(parts[-1])
-                    ifspeed_map[idx] = int(val)
-                
+                    try:
+                        idx = int(parts[-1])
+                        ifspeed_map[idx] = int(val)
+                    except ValueError:
+                        continue
+
             if not ifspeed_map:
                 ifspeeds = data.get("if_speeds") or []
                 for oid_str, val in ifspeeds:
                     parts = oid_str.split(".")
                     if parts:
+                        try:
+                            idx = int(parts[-1])
+                            ifspeed_map[idx] = int(int(val) / 1000000)
+                        except ValueError:
+                            continue
+
+            # Fetch dot1dBasePortIfIndex to map Bridge Port to ifIndex (used by both LLDP and FDB)
+            baseport_map = {}
+            baseports = data.get("baseports") or []
+            for oid_str, val in baseports:
+                parts = oid_str.split(".")
+                if parts:
+                    try:
                         idx = int(parts[-1])
-                        ifspeed_map[idx] = int(int(val) / 1000000)
-                
+                        baseport_map[idx] = int(val)
+                    except ValueError:
+                        continue
+
             # Fetch LLDP
             try:
+                lldp_loc_port_id: dict[int, str] = {}
+                for oid_str, val in (data.get("lldp_loc_port_id") or []):
+                    parts = oid_str.split(".")
+                    if parts:
+                        try:
+                            lldp_loc_port_id[int(parts[-1])] = str(val).strip()
+                        except ValueError:
+                            continue
+
+                lldp_loc_port_desc: dict[int, str] = {}
+                for oid_str, val in (data.get("lldp_loc_port_desc") or []):
+                    parts = oid_str.split(".")
+                    if parts:
+                        try:
+                            lldp_loc_port_desc[int(parts[-1])] = str(val).strip()
+                        except ValueError:
+                            continue
+
                 lldp_caps = {}
                 lldp_caps_list = data.get("lldp_caps") or []
                 for oid_str, val in lldp_caps_list:
@@ -985,9 +1323,34 @@ class TopologyEngine:
                         except Exception:
                             pass
 
+                lldp_chassis: dict[tuple[int, int], str] = {}
+                for oid_str, val in (data.get("lldp_rem_chassis") or []):
+                    parts = oid_str.split(".")
+                    if len(parts) >= 2:
+                        try:
+                            l_port = int(parts[-2])
+                            r_idx = int(parts[-1])
+                            c_mac = parse_mac(val)
+                            if c_mac:
+                                lldp_chassis[(l_port, r_idx)] = c_mac
+                        except Exception:
+                            pass
+
+                lldp_rem_names: dict[tuple[int, int], str] = {}
+                for oid_str, val in (data.get("lldp_names") or []):
+                    parts = oid_str.split(".")
+                    rem_name = str(val).strip()
+                    if rem_name and len(parts) >= 3:
+                        try:
+                            l_port = int(parts[-2])
+                            r_idx = int(parts[-1])
+                            lldp_rem_names[(l_port, r_idx)] = rem_name
+                        except ValueError:
+                            continue
+
                 def is_wlan_ap(val) -> bool:
                     try:
-                        val_bytes = bytes(val)
+                        val_bytes = to_bytes(val)
                         if val_bytes:
                             # In standard LLDP System Capabilities Enabled bit map, bit 3 (0x10) is WLAN AP
                             return bool(val_bytes[0] & 0x10)
@@ -995,90 +1358,103 @@ class TopologyEngine:
                         pass
                     return False
 
-                lldp_names = data.get("lldp_names") or []
-                for oid_str, val in lldp_names:
-                    parts = oid_str.split(".")
-                    rem_name = str(val).strip()
-                    
-                    if rem_name and len(parts) >= 3:
-                        try:
-                            local_port = int(parts[-2])
-                            rem_index = int(parts[-1])
-                            
-                            short_name = rem_name.split(".")[0]
-                            rem_node_id = f"device:{short_name}"
-                            
-                            nodes[rem_node_id] = {"kind": "device", "attrs": {"name": short_name}}
-                            seen_names.add(normalize_name(short_name))
-                            
-                            # HA Correlation for APs (Search by name)
-                            is_ap_by_name = is_access_point_name(short_name)
-                            is_ap = is_ap_by_name
-                            
-                            caps_val = lldp_caps.get((local_port, rem_index))
-                            if caps_val and is_wlan_ap(caps_val):
-                                is_ap = True
-                                _LOGGER.info("Identified %s as an AP via LLDP capabilities", short_name)
-                                
-                            if is_ap:
-                                nodes[rem_node_id]["attrs"]["is_ap"] = True
+                lldp_keys = list(dict.fromkeys(list(lldp_rem_names.keys()) + list(lldp_chassis.keys())))
+                for local_port, rem_index in lldp_keys:
+                    rem_name = lldp_rem_names.get((local_port, rem_index), "")
+                    rem_chassis_mac = lldp_chassis.get((local_port, rem_index), "")
+                    if not rem_name and not rem_chassis_mac:
+                        continue
+
+                    short_name = rem_name.split(".")[0] if rem_name else rem_chassis_mac
+                    rem_node_id = None
+                    if rem_chassis_mac and rem_chassis_mac in known_mac_to_switch_id:
+                        rem_node_id = known_mac_to_switch_id[rem_chassis_mac]
+                    elif short_name:
+                        short_norm = normalize_name(short_name)
+                        for existing_nid, existing_node in nodes.items():
+                            if existing_nid.startswith("device:") and normalize_name(existing_node.get("attrs", {}).get("name", "")) == short_norm:
+                                rem_node_id = existing_nid
+                                break
+                    if not rem_node_id:
+                        rem_node_id = f"device:{short_name}"
+
+                    if rem_node_id == switch_id:
+                        continue
+
+                    # Preserve existing configured node attributes instead of clobbering them
+                    if rem_node_id not in nodes:
+                        nodes[rem_node_id] = {"kind": "device", "attrs": {"name": short_name}}
+                    else:
+                        nodes[rem_node_id].setdefault("attrs", {}).setdefault("name", short_name)
+                    if rem_chassis_mac and not nodes[rem_node_id]["attrs"].get("mac"):
+                        nodes[rem_node_id]["attrs"]["mac"] = rem_chassis_mac
+                    seen_names.add(normalize_name(short_name))
+
+                    # HA Correlation for APs (by name, capabilities, or chassis MAC)
+                    is_ap = bool(nodes[rem_node_id]["attrs"].get("is_ap")) or is_access_point_name(short_name)
+
+                    caps_val = lldp_caps.get((local_port, rem_index))
+                    if caps_val and is_wlan_ap(caps_val):
+                        is_ap = True
+                        _LOGGER.info("Identified %s as an AP via LLDP capabilities", short_name)
+
+                    if is_ap:
+                        nodes[rem_node_id]["attrs"]["is_ap"] = True
+                        if not nodes[rem_node_id]["attrs"].get("device_id"):
+                            matched_ap_dev = get_device_by_mac(dev_reg, rem_chassis_mac) if rem_chassis_mac else None
+                            if not matched_ap_dev and short_name:
                                 short_name_clean = normalize_name(short_name)
                                 for dev in dev_reg.devices:
-                                    if dev.name:
-                                        dev_name_clean = normalize_name(dev.name)
-                                        if dev_name_clean == short_name_clean:
-                                            nodes[rem_node_id]["attrs"]["device_id"] = dev.id
-                                            
-                                            # Better entity selection
-                                            entities = er.async_entries_for_device(ent_reg, dev.id)
-                                            if entities:
-                                                active_entities = [e for e in entities if not e.disabled_by and not e.hidden_by]
-                                                
-                                                preferred = None
-                                                # Look for restart button for APs
-                                                for e in active_entities:
-                                                    if e.domain == "button" and ("restart" in e.entity_id or "reboot" in e.entity_id):
-                                                        preferred = e
-                                                        break
-                                                        
-                                                # Fallback to switch or control
-                                                if not preferred:
-                                                    for e in active_entities:
-                                                        if e.domain in ["switch", "light", "media_player"]:
-                                                            preferred = e
-                                                            break
-                                                            
-                                                if not preferred and active_entities:
-                                                    preferred = active_entities[0]
-                                                    
-                                                if not preferred and entities:
-                                                    preferred = entities[0]
-                                                    
-                                                if preferred:
-                                                    nodes[rem_node_id]["attrs"]["entity_id"] = preferred.entity_id
+                                    if dev.name and normalize_name(dev.name) == short_name_clean:
+                                        matched_ap_dev = dev
+                                        break
+                            if matched_ap_dev:
+                                nodes[rem_node_id]["attrs"]["device_id"] = matched_ap_dev.id
+                                entities = er.async_entries_for_device(ent_reg, matched_ap_dev.id)
+                                if entities:
+                                    active_entities = [e for e in entities if not e.disabled_by and not e.hidden_by]
+                                    preferred = None
+                                    for e in active_entities:
+                                        if e.domain == "button" and ("restart" in e.entity_id or "reboot" in e.entity_id):
+                                            preferred = e
                                             break
-                            
-                            local_port_name = ifname_map.get(local_port, str(local_port))
-                            port_to_neighbor[(switch_id, local_port_name)] = rem_node_id
-                            
-                            port_name_val = ifname_map.get(local_port, f"Port {local_port}")
-                            edge_attrs = {
-                                "bridge_port": port_name_val,
-                                "port_name": port_name_val
-                            }
-                            speed = ifspeed_map.get(local_port)
-                            if speed is not None:
-                                edge_attrs["speed"] = speed
-                                
-                            _LOGGER.debug("Created LLDP edge: %s -> %s on port %s", switch_id, rem_node_id, local_port_name)
-                            edges.append({
-                                "kind": "lldp",
-                                "src": switch_id,
-                                "dst": rem_node_id,
-                                "attrs": edge_attrs
-                            })
-                        except ValueError:
-                            continue
+                                    if not preferred:
+                                        for e in active_entities:
+                                            if e.domain in ["switch", "light", "media_player"]:
+                                                preferred = e
+                                                break
+                                    if not preferred and active_entities:
+                                        preferred = active_entities[0]
+                                    if not preferred and entities:
+                                        preferred = entities[0]
+                                    if preferred:
+                                        nodes[rem_node_id]["attrs"]["entity_id"] = preferred.entity_id
+
+                    local_port_name, port_name_val, resolved_if_idx = resolve_lldp_local_port(
+                        local_port,
+                        lldp_loc_port_id,
+                        lldp_loc_port_desc,
+                        ifname_map,
+                        ifdescr_map,
+                        baseport_map,
+                    )
+                    port_to_neighbor[(switch_id, local_port_name)] = rem_node_id
+
+                    edge_attrs = {
+                        "bridge_port": port_name_val,
+                        "port_name": port_name_val
+                    }
+                    speed = ifspeed_map.get(resolved_if_idx) if resolved_if_idx is not None else ifspeed_map.get(local_port)
+                    if speed is not None:
+                        edge_attrs["speed"] = speed
+
+                    _LOGGER.debug("Created LLDP edge: %s -> %s on port %s", switch_id, rem_node_id, local_port_name)
+                    edges.append({
+                        "kind": "lldp",
+                        "src": switch_id,
+                        "dst": rem_node_id,
+                        "attrs": edge_attrs
+                    })
             except Exception as e:
                 _LOGGER.error("Failed to process LLDP from %s: %s", name, e)
                 
@@ -1088,48 +1464,84 @@ class TopologyEngine:
             for oid_str, val in ifstatus:
                 parts = oid_str.split(".")
                 if parts:
-                    idx = int(parts[-1])
-                    ifstatus_map[idx] = int(val)
-                
-            # Fetch dot1dBasePortIfIndex to map Bridge Port to ifIndex
-            baseport_map = {}
-            baseports = data.get("baseports") or []
-            for oid_str, val in baseports:
-                parts = oid_str.split(".")
-                if parts:
-                    idx = int(parts[-1])
-                    baseport_map[idx] = int(val)
+                    try:
+                        idx = int(parts[-1])
+                        ifstatus_map[idx] = int(val)
+                    except ValueError:
+                        continue
                 
             # Fetch FDB
             try:
                 if name in self.unsupported_fdb_devices:
-                    _LOGGER.debug("Skipping FDB poll for known unsupported device %s", name)
-                    continue
+                    skip_count = self._fdb_skip_counts.get(name, 0) + 1
+                    if skip_count < FDB_RETRY_INTERVAL_POLLS:
+                        self._fdb_skip_counts[name] = skip_count
+                        _LOGGER.debug(
+                            "Skipping FDB poll for %s (%d/%d until retry)",
+                            name, skip_count, FDB_RETRY_INTERVAL_POLLS,
+                        )
+                        continue
+                    self._fdb_skip_counts[name] = 0
+                    self.unsupported_fdb_devices.discard(name)
+                    _LOGGER.debug("Retrying FDB poll for previously empty device %s", name)
                     
-                fdb_entries = data.get("q_fdb")
+                q_fdb_raw = data.get("q_fdb")
+                fdb_raw = data.get("fdb")
+                fdb_entries = q_fdb_raw
                 using_q_mib = True
                 
                 if not fdb_entries:
                     _LOGGER.info("Q-BRIDGE-MIB returned no FDB entries for %s, falling back to Bridge-MIB", name)
-                    fdb_entries = data.get("fdb") or []
+                    fdb_entries = fdb_raw or []
                     using_q_mib = False
                     
-                if not fdb_entries:
-                    _LOGGER.info("Device %s returned no FDB entries. Skipping in future polls.", name)
-                    self.unsupported_fdb_devices.add(name)
+                if fdb_entries:
+                    self._fdb_empty_counts[name] = 0
+                    self._fdb_skip_counts[name] = 0
+                    self.unsupported_fdb_devices.discard(name)
+                else:
+                    # Only count toward unsupported threshold when walks succeeded cleanly (not timeouts/errors)
+                    had_snmp_error = q_fdb_raw is None or fdb_raw is None
+                    is_ap_node = bool(nodes[switch_id]["attrs"].get("is_ap"))
+                    if had_snmp_error:
+                        _LOGGER.info("FDB SNMP query errored or timed out for %s; will retry on next poll.", name)
+                    elif not is_ap_node:
+                        empty_count = self._fdb_empty_counts.get(name, 0) + 1
+                        self._fdb_empty_counts[name] = empty_count
+                        if empty_count >= FDB_EMPTY_THRESHOLD:
+                            _LOGGER.info(
+                                "Device %s returned no FDB entries for %d consecutive polls. Throttling FDB retries.",
+                                name, empty_count,
+                            )
+                            self.unsupported_fdb_devices.add(name)
+                        else:
+                            _LOGGER.info(
+                                "Device %s returned no FDB entries (%d/%d); will retry on next poll.",
+                                name, empty_count, FDB_EMPTY_THRESHOLD,
+                            )
                     
                 for oid_str, val in fdb_entries:
-                    parts = oid_str.split(".")
-                    
-                    if using_q_mib and len(parts) >= 7:
-                        mac_parts = parts[-6:]
-                    elif not using_q_mib and len(parts) >= 6:
-                        mac_parts = parts[-6:]
-                    else:
+                    base_oid = OID_Q_FDB_PORT if using_q_mib else OID_FDB_PORT
+                    suffix = _oid_suffix(oid_str, base_oid)
+                    if suffix is None:
                         continue
-                        
+                    suffix_parts = suffix.split(".")
+                    if using_q_mib:
+                        # dot1qTpFdbPort index is <fdbId>.<m1>.<m2>.<m3>.<m4>.<m5>.<m6>
+                        if len(suffix_parts) != 7:
+                            continue
+                        mac_parts = suffix_parts[1:7]
+                    else:
+                        # dot1dTpFdbPort index is <m1>.<m2>.<m3>.<m4>.<m5>.<m6>
+                        if len(suffix_parts) != 6:
+                            continue
+                        mac_parts = suffix_parts
+
                     try:
-                        mac = ":".join([f"{int(p):02X}" for p in mac_parts])
+                        octets = [int(p) for p in mac_parts]
+                        if not all(0 <= o <= 255 for o in octets):
+                            continue
+                        mac = ":".join([f"{o:02X}" for o in octets])
                         mac_upper = mac.upper()
                         active_macs.add(mac_upper)
 
@@ -1191,7 +1603,7 @@ class TopologyEngine:
                         # HA Correlation: Find device by MAC or manual mapping/IP attribute fallbacks
                         try:
                             device = None
-                            mac_key = mac.replace(":", "").replace("-", "").upper()
+                            mac_key = normalize_mac(mac)
                             is_explicitly_unlinked = False
                             if hasattr(self, "manual_device_mappings") and mac_key in self.manual_device_mappings:
                                 manual_device_id = self.manual_device_mappings[mac_key]
@@ -1205,7 +1617,7 @@ class TopologyEngine:
                                 
                             if device and endpoint_id in nodes:
                                 nodes[endpoint_id]["attrs"]["device_id"] = device.id
-                                if device.name and not re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', device.name):
+                                if device.name and not re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', str(device.name)):
                                     nodes[endpoint_id]["attrs"]["name"] = format_friendly_name(device.name_by_user or device.name)
                                     
                                 # Sync the primary IP of the device from its HA entity states
@@ -1281,18 +1693,21 @@ class TopologyEngine:
                 
         _LOGGER.info("PORT TO NEIGHBOR MAP: %s", {f"{k[0]}:{k[1]}": v for k, v in port_to_neighbor.items()})
 
-        # Link gateways discovered in switch FDBs when no LLDP edge already connects them
+        # Link infrastructure devices (gateways, APs, switches) discovered in switch FDBs when no LLDP edge connects them
+        def _has_edge_between(a: str, b: str) -> bool:
+            return any(
+                (e.get("src") == a and e.get("dst") == b)
+                or (e.get("src") == b and e.get("dst") == a)
+                for e in edges
+            )
+
+        # Pass 1: Gateways
         for src_sw, dst_gw, p_name, speed_mbps in pending_gateway_fdb_links:
             if not nodes.get(dst_gw, {}).get("attrs", {}).get("is_gateway"):
                 continue
             if (src_sw, p_name) in port_to_neighbor:
                 continue
-            already_linked = any(
-                (e.get("src") == src_sw and e.get("dst") == dst_gw)
-                or (e.get("src") == dst_gw and e.get("dst") == src_sw)
-                for e in edges
-            )
-            if not already_linked:
+            if not _has_edge_between(src_sw, dst_gw):
                 edge_attrs = {"bridge_port": p_name}
                 if speed_mbps is not None:
                     edge_attrs["speed"] = speed_mbps
@@ -1303,6 +1718,77 @@ class TopologyEngine:
                     "attrs": edge_attrs,
                 })
                 _LOGGER.debug("Linked gateway %s to %s on port %s via FDB", dst_gw, src_sw, p_name)
+
+        # Pass 2: Access Points learned via switch FDB when LLDP did not connect them
+        for src_sw, dst_ap, p_name, speed_mbps in pending_gateway_fdb_links:
+            src_attrs = nodes.get(src_sw, {}).get("attrs", {})
+            dst_attrs = nodes.get(dst_ap, {}).get("attrs", {})
+            if src_attrs.get("is_ap") or not dst_attrs.get("is_ap"):
+                continue
+            if (src_sw, p_name) in port_to_neighbor:
+                continue
+            if not _has_edge_between(src_sw, dst_ap):
+                edge_attrs = {"bridge_port": p_name, "port_name": p_name}
+                if speed_mbps is not None:
+                    edge_attrs["speed"] = speed_mbps
+                edges.append({
+                    "kind": "lldp",
+                    "src": src_sw,
+                    "dst": dst_ap,
+                    "attrs": edge_attrs,
+                })
+                port_to_neighbor[(src_sw, p_name)] = dst_ap
+                # Move endpoints learned on this AP uplink port under the AP node
+                for edge in edges:
+                    if (
+                        edge.get("kind") == "fdb"
+                        and edge.get("dst") == src_sw
+                        and edge.get("attrs", {}).get("bridge_port") == p_name
+                        and nodes.get(edge.get("src"), {}).get("kind") == "endpoint"
+                    ):
+                        edge["dst"] = dst_ap
+                _LOGGER.debug("Linked AP %s to %s on port %s via FDB", dst_ap, src_sw, p_name)
+
+        # Pass 3: Unlinked Switch-to-Switch pairs (cycle-safe connected-components check)
+        uf_parent: dict[str, str] = {}
+
+        def _uf_find(x: str) -> str:
+            while uf_parent.get(x, x) != x:
+                uf_parent[x] = uf_parent.get(uf_parent[x], uf_parent[x])
+                x = uf_parent[x]
+            return x
+
+        def _uf_union(a: str, b: str) -> bool:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra == rb:
+                return False
+            uf_parent[rb] = ra
+            return True
+
+        for edge in edges:
+            e_src, e_dst = edge.get("src"), edge.get("dst")
+            if e_src and e_dst and str(e_src).startswith("device:") and str(e_dst).startswith("device:"):
+                _uf_union(e_src, e_dst)
+
+        for src_sw, dst_sw, p_name, speed_mbps in pending_gateway_fdb_links:
+            src_attrs = nodes.get(src_sw, {}).get("attrs", {})
+            dst_attrs = nodes.get(dst_sw, {}).get("attrs", {})
+            if src_attrs.get("is_ap") or dst_attrs.get("is_ap") or dst_attrs.get("is_gateway"):
+                continue
+            if (src_sw, p_name) in port_to_neighbor:
+                continue
+            if not _has_edge_between(src_sw, dst_sw) and _uf_union(src_sw, dst_sw):
+                edge_attrs = {"bridge_port": p_name, "port_name": p_name}
+                if speed_mbps is not None:
+                    edge_attrs["speed"] = speed_mbps
+                edges.append({
+                    "kind": "lldp",
+                    "src": src_sw,
+                    "dst": dst_sw,
+                    "attrs": edge_attrs,
+                })
+                port_to_neighbor[(src_sw, p_name)] = dst_sw
+                _LOGGER.debug("Linked switch %s to %s on port %s via FDB", dst_sw, src_sw, p_name)
 
         # Persistence: Use stored nodes and edges
         stored_nodes = stored_data.get("nodes", {})
@@ -1342,14 +1828,16 @@ class TopologyEngine:
                             # Verify if the bridge_port is valid for this switch
                             s_data = switch_data[dst_name]
                             valid_ports = set()
-                            if_names = s_data.get("if_names") or []
-                            if isinstance(if_names, (list, tuple)):
-                                for item in if_names:
-                                    if isinstance(item, (list, tuple)) and len(item) == 2:
-                                        valid_ports.add(str(item[1]).strip().lower())
+                            for port_list in (s_data.get("if_names") or [], s_data.get("if_descrs") or []):
+                                if isinstance(port_list, (list, tuple)):
+                                    for item in port_list:
+                                        if isinstance(item, (list, tuple)) and len(item) == 2:
+                                            val_p = str(item[1]).strip().lower()
+                                            if val_p:
+                                                valid_ports.add(val_p)
                             
                             bridge_port = s_edge.get("attrs", {}).get("bridge_port")
-                            if bridge_port and str(bridge_port).strip().lower() not in valid_ports:
+                            if valid_ports and bridge_port and str(bridge_port).strip().lower() not in valid_ports:
                                 _LOGGER.info(
                                     "Discarding invalid historical edge: %s -> %s on port %s (port not valid on switch)",
                                     s_edge.get("src"), dst_id, bridge_port
@@ -1368,7 +1856,7 @@ class TopologyEngine:
         stored_nodes_by_mac = {}
         cleaned_stored_nodes = {}
         for nid, node in stored_nodes.items():
-            mac = node.get("attrs", {}).get("mac", "").upper()
+            mac = str(node.get("attrs", {}).get("mac") or "").upper()
             if not mac:
                 cleaned_stored_nodes[nid] = node
                 continue
@@ -1403,18 +1891,18 @@ class TopologyEngine:
         # Add all stored nodes as "down" initially
         nodes_to_ping = []
         for node_id, node in stored_nodes.items():
-            mac = node.get("attrs", {}).get("mac", "")
+            mac = str(node.get("attrs", {}).get("mac") or "")
             mac_upper = mac.upper()
             
             # If the stored node has no IP or Unknown IP, try to resolve it from mac_to_ip
-            current_ip = node.get("attrs", {}).get("ip", "Unknown")
+            current_ip = str(node.get("attrs", {}).get("ip") or "Unknown")
             if (not current_ip or current_ip == "Unknown") and mac_upper in mac_to_ip:
                 node["attrs"]["ip"] = mac_to_ip[mac_upper]
                 _LOGGER.debug("Resolved stored node %s IP to %s from ARP table", node_id, mac_to_ip[mac_upper])
                 current_ip = mac_to_ip[mac_upper]
                 
             # Resolve/Update friendly name from DNS if the IP is known
-            current_name = node.get("attrs", {}).get("name", "")
+            current_name = str(node.get("attrs", {}).get("name") or "")
             if current_ip != "Unknown":
                 dns_name = await self._async_resolve_dns(current_ip, mac_to_name, mac_upper)
                 
@@ -1453,13 +1941,13 @@ class TopologyEngine:
         # Apply active presence from ARP and FDB walks to update state
         for node_id, node in merged_nodes.items():
             if node.get("kind") == "endpoint":
-                mac = node.get("attrs", {}).get("mac", "").upper()
+                mac = str(node.get("attrs", {}).get("mac") or "").upper()
                 if mac in active_macs:
                     node["attrs"]["state"] = "up"
             
         # Overwrite with newly discovered nodes (mark as "up") with discovery deduplication
         for node_id, node in nodes.items():
-            mac = node.get("attrs", {}).get("mac", "").upper()
+            mac = str(node.get("attrs", {}).get("mac") or "").upper()
             
             existing_nid = None
             if mac:
@@ -1467,7 +1955,7 @@ class TopologyEngine:
                     existing_nid = node_id
                 else:
                     for nid, m_node in merged_nodes.items():
-                        if m_node.get("attrs", {}).get("mac", "").upper() == mac:
+                        if str(m_node.get("attrs", {}).get("mac") or "").upper() == mac:
                             existing_nid = nid
                             break
             
@@ -1507,10 +1995,12 @@ class TopologyEngine:
                     "attrs": {**node.get("attrs", {}), "state": "up"}
                 }
             
-        # Delete switch interface MACs from merged_nodes and edges
+        # Delete switch interface MACs from merged_nodes and edges (endpoints only — never infrastructure devices)
         for nid in list(merged_nodes.keys()):
             node = merged_nodes[nid]
-            mac = node.get("attrs", {}).get("mac", "")
+            if node.get("kind") != "endpoint":
+                continue
+            mac = str(node.get("attrs", {}).get("mac") or "")
             if mac and mac.upper() in known_macs:
                 _LOGGER.debug("Cleaning up switch interface node %s", nid)
                 del merged_nodes[nid]
@@ -1519,7 +2009,7 @@ class TopologyEngine:
         # Forcefully tag switches to ensure pop-up works even for stored nodes
         for node_id, node in merged_nodes.items():
             if node.get("kind") == "device":
-                name = node.get("attrs", {}).get("name", "")
+                name = str(node.get("attrs", {}).get("name") or "")
                 is_ap_by_name = is_access_point_name(name) or node.get("attrs", {}).get("is_ap")
                 if name and not is_ap_by_name and not node.get("attrs", {}).get("is_gateway"):
                     node["attrs"]["integration"] = "snmp_switch_manager"
@@ -1559,9 +2049,9 @@ class TopologyEngine:
                 if node.get("kind") == "device" or node.get("attrs", {}).get("is_ap") or node.get("attrs", {}).get("is_gateway"):
                     m = node.get("attrs", {}).get("mac")
                     if m:
-                        infra_macs.add(m.replace(":", "").replace("-", "").upper())
+                        infra_macs.add(normalize_mac(m))
             for m in known_macs:
-                infra_macs.add(m.replace(":", "").replace("-", "").upper())
+                infra_macs.add(normalize_mac(m))
 
             for state in self.hass.states.async_all():
                 if state.entity_id.startswith("device_tracker."):
@@ -1599,7 +2089,9 @@ class TopologyEngine:
                     if not client_mac:
                         continue
 
-                    clean_c_mac = client_mac.replace(":", "").replace("-", "").upper()
+                    clean_c_mac = normalize_mac(client_mac)
+                    if not clean_c_mac:
+                        continue
                     # Do not treat APs or switches as wireless clients
                     if clean_c_mac in infra_macs:
                         continue
@@ -1607,16 +2099,16 @@ class TopologyEngine:
                     # Find the AP device in HA
                     ap_device = None
                     if ap_mac:
-                        ap_device = get_device_by_mac(dev_reg, ap_mac)
+                        ap_device = get_device_by_mac(dev_reg, str(ap_mac))
                         if not ap_device:
                             # Match first 5 bytes prefix (common for multi-BSSID radios)
-                            clean_ap_mac = ap_mac.replace(":", "").replace("-", "").lower()
+                            clean_ap_mac = normalize_mac(ap_mac).lower()
                             if len(clean_ap_mac) >= 10:
                                 ap_prefix = clean_ap_mac[:10]
                                 for dev in dev_reg.devices:
                                     for conn in dev.connections:
-                                        if conn[0] == dr.CONNECTION_NETWORK_MAC and conn[1]:
-                                            c_mac = conn[1].replace(":", "").replace("-", "").lower()
+                                        if len(conn) > 1 and conn[0] == dr.CONNECTION_NETWORK_MAC and conn[1]:
+                                            c_mac = normalize_mac(conn[1]).lower()
                                             if c_mac.startswith(ap_prefix):
                                                 ap_device = dev
                                                 break
@@ -1641,9 +2133,9 @@ class TopologyEngine:
 
                     # If not matched by device_id, match by MAC directly in merged_nodes
                     if not ap_node_id and ap_mac:
-                        clean_ap_mac = ap_mac.replace(":", "").replace("-", "").upper()
+                        clean_ap_mac = normalize_mac(ap_mac)
                         for nid, node in merged_nodes.items():
-                            n_mac = (node.get("attrs", {}).get("mac") or "").replace(":", "").replace("-", "").upper()
+                            n_mac = normalize_mac(node.get("attrs", {}).get("mac"))
                             if n_mac and n_mac == clean_ap_mac:
                                 ap_node_id = nid
                                 node.setdefault("attrs", {})["state"] = "up"
@@ -1662,15 +2154,15 @@ class TopologyEngine:
                                 break
 
                     if not ap_node_id:
-                        clean_ap_mac = ap_mac.replace(":", "").replace("-", "").upper() if ap_mac else ""
+                        clean_ap_mac = normalize_mac(ap_mac) if ap_mac else ""
                         ap_node_id = f"device:ap:{clean_ap_mac}" if clean_ap_mac else f"device:{normalize_name(ap_device.name if ap_device else (ap_name or 'AP'))}"
                         merged_nodes[ap_node_id] = {
                             "kind": "device",
                             "attrs": {
-                                "name": (ap_device.name if ap_device else ap_name) or "Wireless Access Point",
+                                "name": str((ap_device.name if ap_device else ap_name) or "Wireless Access Point"),
                                 "is_ap": True,
                                 "device_id": ap_device.id if ap_device else None,
-                                "mac": ap_mac.upper() if ap_mac else "",
+                                "mac": str(ap_mac).upper() if ap_mac else "",
                                 "ip": "Unknown",
                                 "state": "up"
                             }
@@ -1679,13 +2171,13 @@ class TopologyEngine:
                     # Check if client already exists in merged_nodes by normalized MAC
                     client_node_id = None
                     for nid, node in merged_nodes.items():
-                        n_mac = (node.get("attrs", {}).get("mac") or "").replace(":", "").replace("-", "").upper()
+                        n_mac = normalize_mac(node.get("attrs", {}).get("mac"))
                         if n_mac and n_mac == clean_c_mac:
                             client_node_id = nid
                             break
 
                     if not client_node_id:
-                        formatted_mac = parse_mac(client_mac) or client_mac.upper()
+                        formatted_mac = parse_mac(client_mac) or str(client_mac).upper()
                         client_node_id = f"endpoint:{formatted_mac}"
                         client_name = state.attributes.get("host_name") or state.attributes.get("friendly_name") or formatted_mac
                         merged_nodes[client_node_id] = {
@@ -1718,6 +2210,112 @@ class TopologyEngine:
                 _LOGGER.info("Successfully mapped %d wireless clients to APs using live state data", wireless_overrides)
         except Exception as e:
             _LOGGER.error("Error during generic wireless mapping: %s", e)
+
+        # 5.2 Aruba Instant (AI-AP-MIB) Wireless Client Mapping
+        try:
+            aruba_aps: dict[str, dict] = {}
+            aruba_clients: dict[str, dict] = {}
+            for s_data in switch_data.values():
+                if not s_data.get("aruba_ai_client_ap_ips") and not s_data.get("aruba_ai_client_macs"):
+                    continue
+                aps_chunk, clients_chunk = parse_aruba_instant_tables(
+                    s_data.get("aruba_ai_ap_macs"),
+                    s_data.get("aruba_ai_ap_names"),
+                    s_data.get("aruba_ai_ap_ips"),
+                    s_data.get("aruba_ai_client_macs"),
+                    s_data.get("aruba_ai_client_ips"),
+                    s_data.get("aruba_ai_client_ap_ips"),
+                    s_data.get("aruba_ai_client_names"),
+                )
+                aruba_aps.update(aps_chunk)
+                aruba_clients.update(clients_chunk)
+
+            if aruba_clients:
+                aruba_mapped = 0
+                for clean_c_mac, c_info in aruba_clients.items():
+                    if clean_c_mac in known_macs:
+                        continue
+                    ap_ip = c_info.get("ap_ip")
+                    ap_meta = aruba_aps.get(ap_ip, {})
+                    ap_meta_mac = normalize_mac(ap_meta.get("mac"))
+                    ap_meta_name = normalize_name(ap_meta.get("name"))
+
+                    # Find matching AP node in merged_nodes (prefer IP match, then MAC, then name)
+                    ap_node_id = None
+                    for nid, node in merged_nodes.items():
+                        if node.get("kind") != "device":
+                            continue
+                        n_attrs = node.get("attrs", {})
+                        if ap_ip and n_attrs.get("ip") == ap_ip:
+                            ap_node_id = nid
+                            break
+                    if not ap_node_id and ap_meta_mac:
+                        for nid, node in merged_nodes.items():
+                            if node.get("kind") != "device":
+                                continue
+                            if normalize_mac(node.get("attrs", {}).get("mac")) == ap_meta_mac:
+                                ap_node_id = nid
+                                break
+                    if not ap_node_id and ap_meta_name:
+                        for nid, node in merged_nodes.items():
+                            if node.get("kind") != "device":
+                                continue
+                            if normalize_name(node.get("attrs", {}).get("name")) == ap_meta_name:
+                                ap_node_id = nid
+                                break
+
+                    if not ap_node_id:
+                        continue
+
+                    merged_nodes[ap_node_id].setdefault("attrs", {})["is_ap"] = True
+
+                    # Find or create endpoint node for this wireless client
+                    client_node_id = None
+                    for nid, node in merged_nodes.items():
+                        if normalize_mac(node.get("attrs", {}).get("mac")) == clean_c_mac:
+                            client_node_id = nid
+                            break
+
+                    formatted_mac = c_info["mac"]
+                    if not client_node_id:
+                        client_node_id = f"endpoint:{formatted_mac}"
+                        merged_nodes[client_node_id] = {
+                            "kind": "endpoint",
+                            "attrs": {
+                                "name": format_friendly_name(c_info.get("name") or formatted_mac),
+                                "mac": formatted_mac,
+                                "ip": c_info.get("ip") or "Unknown",
+                                "state": "up",
+                            },
+                        }
+                    else:
+                        c_attrs = merged_nodes[client_node_id].setdefault("attrs", {})
+                        c_attrs["state"] = "up"
+                        if c_info.get("ip") and (not c_attrs.get("ip") or c_attrs.get("ip") == "Unknown"):
+                            c_attrs["ip"] = c_info["ip"]
+                        cur_name = str(c_attrs.get("name") or "")
+                        if c_info.get("name") and (
+                            not cur_name
+                            or cur_name == "Unknown"
+                            or normalize_mac(cur_name) == clean_c_mac
+                        ):
+                            c_attrs["name"] = format_friendly_name(c_info["name"])
+
+                    active_macs.add(clean_c_mac)
+                    active_macs.add(formatted_mac)
+                    edges = [edge for edge in edges if edge.get("src") != client_node_id]
+                    edges.append({
+                        "kind": "fdb",
+                        "src": client_node_id,
+                        "dst": ap_node_id,
+                        "attrs": {"type": "wifi"},
+                    })
+                    aruba_mapped += 1
+
+                if aruba_mapped > 0:
+                    _LOGGER.info("Mapped %d Aruba Instant wireless clients to their associated APs", aruba_mapped)
+        except Exception as e:
+            _LOGGER.error("Error during Aruba Instant wireless mapping: %s", e)
             
         # 5.5 AP Uplink/Mesh Overrides: Use _uplink_mac sensors from HA to map AP parent uplinks
         try:
@@ -1726,11 +2324,11 @@ class TopologyEngine:
                     dev_id = node.get("attrs", {}).get("device_id")
                     if not dev_id:
                         # Fallback search by name
-                        name = node.get("attrs", {}).get("name", "")
+                        name = str(node.get("attrs", {}).get("name") or "")
                         if name:
-                            norm_name = name.lower().replace(" ", "").replace("-", "")
+                            norm_name = normalize_name(name)
                             for dev in dev_reg.devices:
-                                if dev.name and dev.name.lower().replace(" ", "").replace("-", "") == norm_name:
+                                if dev.name and normalize_name(dev.name) == norm_name:
                                     dev_id = dev.id
                                     break
                                     
@@ -1740,12 +2338,12 @@ class TopologyEngine:
                             if ent_entry.entity_id.endswith("_uplink_mac"):
                                 state_val = self.hass.states.get(ent_entry.entity_id)
                                 if state_val and state_val.state and state_val.state not in ["unknown", "unavailable"]:
-                                    parent_mac = state_val.state.upper().replace(":", "").replace("-", "")
+                                    parent_mac = normalize_mac(state_val.state)
                                     if len(parent_mac) == 12:
                                         # Find the parent AP or switch node by MAC
                                         parent_nid = None
                                         for possible_nid, possible_node in merged_nodes.items():
-                                            pmac = possible_node.get("attrs", {}).get("mac", "").upper().replace(":", "").replace("-", "")
+                                            pmac = normalize_mac(possible_node.get("attrs", {}).get("mac"))
                                             if pmac == parent_mac:
                                                 parent_nid = possible_nid
                                                 break
@@ -1776,13 +2374,13 @@ class TopologyEngine:
             if node.get("kind") == "device" or node.get("attrs", {}).get("is_ap") or node.get("attrs", {}).get("is_gateway"):
                 m = node.get("attrs", {}).get("mac")
                 if m:
-                    infra_macs_all.add(m.replace(":", "").replace("-", "").upper())
+                    infra_macs_all.add(normalize_mac(m))
         for nid in list(merged_nodes.keys()):
             node = merged_nodes[nid]
             if node.get("kind") == "endpoint":
-                m = (node.get("attrs", {}).get("mac") or "").replace(":", "").replace("-", "").upper()
+                m = normalize_mac(node.get("attrs", {}).get("mac"))
                 name = normalize_name(node.get("attrs", {}).get("name", ""))
-                is_infra = m in infra_macs_all or (name and (name.startswith("ap") or name.startswith("switch") or "gateway" in name))
+                is_infra = (m and m in infra_macs_all) or (name and (name.startswith("ap") or name.startswith("switch") or "gateway" in name))
                 if is_infra:
                     _LOGGER.info("Purging duplicate endpoint node %s (%s) representing infrastructure device", nid, node.get("attrs", {}).get("name"))
                     del merged_nodes[nid]
@@ -1794,7 +2392,7 @@ class TopologyEngine:
                 node["kind"] = "device"
                 ap_mac_val = node["attrs"].get("mac")
                 if ap_mac_val:
-                    clean_ap_mac = ap_mac_val.upper().replace(":", "").replace("-", "")
+                    clean_ap_mac = normalize_mac(ap_mac_val)
                     new_nid = f"device:ap:{clean_ap_mac}"
                     if nid != new_nid:
                         _LOGGER.debug("Renaming AP node %s to %s to satisfy card layout", nid, new_nid)
@@ -1821,7 +2419,7 @@ class TopologyEngine:
             )
             if is_parent:
                 dev_id = attrs.get("device_id")
-                mac_clean = attrs.get("mac", "").upper().replace(":", "").replace("-", "") if attrs.get("mac") else ""
+                mac_clean = normalize_mac(attrs.get("mac")) if attrs.get("mac") else ""
                 name_clean = normalize_name(attrs.get("name", "")) if attrs.get("name") else ""
                 
                 # Deduplication key for parent infrastructure
@@ -1877,87 +2475,98 @@ class TopologyEngine:
 
         for node_id, node in merged_nodes.items():
             attrs = node.setdefault("attrs", {})
-            mac = attrs.get("mac", "").upper()
+            mac = str(attrs.get("mac") or "").upper()
             name = attrs.get("name")
-            ip = attrs.get("ip", "Unknown")
+            ip = str(attrs.get("ip") or "Unknown")
             
             matching_device = None
-            mac_key = mac.replace(":", "").replace("-", "").upper() if mac else ""
+            mac_key = normalize_mac(mac) if mac else ""
             
-            # Check manual device mappings override first
-            is_explicitly_unlinked = False
-            if mac_key and mac_key in self.manual_device_mappings:
-                manual_device_id = self.manual_device_mappings[mac_key]
-                if manual_device_id == "unlinked" or not manual_device_id:
-                    is_explicitly_unlinked = True
-                else:
-                    manual_dev = dev_reg.async_get(manual_device_id)
-                    matching_device = get_primary_device(dev_reg, ent_reg, manual_dev)
-            
-            if not matching_device and not is_explicitly_unlinked:
-                matching_device = find_correlated_device(self.hass, mac, ip, name)
-                                
-            # Disassociate stale connection on incompatible devices to prevent automatic HA registry merge
-            if mac and name:
-                old_device = get_device_by_mac(dev_reg, mac)
+            try:
+                # Check manual device mappings override first
+                is_explicitly_unlinked = False
+                if mac_key and mac_key in self.manual_device_mappings:
+                    manual_device_id = self.manual_device_mappings[mac_key]
+                    if manual_device_id == "unlinked" or not manual_device_id:
+                        is_explicitly_unlinked = True
+                    else:
+                        manual_dev = dev_reg.async_get(manual_device_id)
+                        matching_device = get_primary_device(dev_reg, ent_reg, manual_dev)
                 
-                if old_device and old_device.name and (not matching_device or matching_device.id != old_device.id):
-                    n1 = normalize_name(name)
-                    n2 = normalize_name(old_device.name)
-                    # Only enforce name check for personal roaming devices (laptops, phones, tablets, etc.)
-                    roaming_keywords = ["laptop", "phone", "ipad", "iphone", "macbook", "workstation", "pc", "desktop", "tablet", "computer"]
-                    is_roaming = any(k in n1 or k in n2 for k in roaming_keywords)
-                    if is_roaming and self.entry_id in get_device_config_entry_ids(old_device):
-                        if len(n1) > 2 and len(n2) > 2 and n1 not in n2 and n2 not in n1:
-                            _LOGGER.info(
-                                "Disassociating stale connection for MAC %s from incompatible device %s (%s)",
-                                mac, old_device.name, old_device.id
-                            )
-                            dev_entries = get_device_config_entry_ids(old_device)
-                            remaining_entities = [
-                                e for e in er.async_entries_for_device(ent_reg, old_device.id, include_disabled_entities=True)
-                                if e.platform != DOMAIN
-                            ]
-                            is_solely_owned = (
-                                dev_entries == [self.entry_id]
-                                and all(ident[0] == DOMAIN for ident in old_device.identifiers)
-                                and not remaining_entities
-                            )
-                            if is_solely_owned:
+                if not matching_device and not is_explicitly_unlinked:
+                    matching_device = find_correlated_device(self.hass, mac, ip, name)
+                                    
+                # Disassociate stale connection on incompatible devices to prevent automatic HA registry merge
+                if mac and name:
+                    old_device = get_device_by_mac(dev_reg, mac)
+                    
+                    if old_device and old_device.name and (not matching_device or matching_device.id != old_device.id):
+                        n1 = normalize_name(name)
+                        n2 = normalize_name(old_device.name)
+                        # Only enforce name check for personal roaming devices (laptops, phones, tablets, etc.)
+                        roaming_keywords = ["laptop", "phone", "ipad", "iphone", "macbook", "workstation", "pc", "desktop", "tablet", "computer"]
+                        is_roaming = any(k in n1 or k in n2 for k in roaming_keywords)
+                        if is_roaming and self.entry_id in get_device_config_entry_ids(old_device):
+                            if len(n1) > 2 and len(n2) > 2 and n1 not in n2 and n2 not in n1:
                                 _LOGGER.info(
-                                    "Removing solely-owned stale device %s (%s) for MAC %s",
-                                    old_device.name, old_device.id, mac
+                                    "Disassociating stale connection for MAC %s from incompatible device %s (%s)",
+                                    mac, old_device.name, old_device.id
                                 )
-                                dev_reg.async_remove_device(old_device.id)
-                            else:
-                                _LOGGER.info(
-                                    "Detaching config entry %s from shared device %s (%s) for MAC %s",
-                                    self.entry_id, old_device.name, old_device.id, mac
+                                dev_entries = get_device_config_entry_ids(old_device)
+                                remaining_entities = [
+                                    e for e in er.async_entries_for_device(ent_reg, old_device.id, include_disabled_entities=True)
+                                    if e.platform != DOMAIN
+                                ]
+                                is_solely_owned = (
+                                    dev_entries == [self.entry_id]
+                                    and all(ident[0] == DOMAIN for ident in old_device.identifiers)
+                                    and not remaining_entities
                                 )
-                                dev_reg.async_update_device(old_device.id, remove_config_entry_id=self.entry_id)
-                        
-            if not matching_device and name:
-                # Match by normalized name
-                target_name = normalize_name(name)
-                for dev in dev_reg.devices:
-                    if dev.name and normalize_name(dev.name) == target_name:
-                        matching_device = get_primary_device(dev_reg, ent_reg, dev)
-                        break
-                        
-            if matching_device:
-                if matching_device.name_by_user:
-                    attrs["name"] = format_friendly_name(matching_device.name_by_user)
-                elif matching_device.name:
-                    attrs["name"] = format_friendly_name(matching_device.name)
-                attrs["device_id"] = matching_device.id
+                                if is_solely_owned:
+                                    _LOGGER.info(
+                                        "Removing solely-owned stale device %s (%s) for MAC %s",
+                                        old_device.name, old_device.id, mac
+                                    )
+                                    dev_reg.async_remove_device(old_device.id)
+                                else:
+                                    _LOGGER.info(
+                                        "Detaching config entry %s from shared device %s (%s) for MAC %s",
+                                        self.entry_id, old_device.name, old_device.id, mac
+                                    )
+                                    dev_reg.async_update_device(old_device.id, remove_config_entry_id=self.entry_id)
+                            
+                if not matching_device and not is_explicitly_unlinked and name:
+                    # Match by normalized name (never cross-bind to an HA device with a different MAC)
+                    target_name = normalize_name(name)
+                    for dev in dev_reg.devices:
+                        if dev.name and normalize_name(dev.name) == target_name:
+                            if not has_conflicting_mac(dev, mac_key):
+                                matching_device = get_primary_device(dev_reg, ent_reg, dev)
+                                break
 
-                # Sync the primary IP of the device from its HA entity states
-                dev_entities = get_all_device_entities(ent_reg, dev_reg, matching_device, include_disabled=True)
-                primary_ip = extract_ip_from_entities(self.hass, dev_entities)
-                if primary_ip:
-                    attrs["ip"] = primary_ip
-                dev_entities = get_all_device_entities(ent_reg, dev_reg, matching_device, include_disabled=False)
-                attrs["state"] = resolve_device_state(self.hass, matching_device, dev_entities, attrs.get("state", "down"))
+                if matching_device:
+                    if matching_device.name_by_user:
+                        attrs["name"] = format_friendly_name(matching_device.name_by_user)
+                    elif matching_device.name:
+                        attrs["name"] = format_friendly_name(matching_device.name)
+                    attrs["device_id"] = matching_device.id
+
+                    # Sync the primary IP of the device from its HA entity states
+                    dev_entities = get_all_device_entities(ent_reg, dev_reg, matching_device, include_disabled=True)
+                    primary_ip = extract_ip_from_entities(self.hass, dev_entities)
+                    if primary_ip:
+                        attrs["ip"] = primary_ip
+                    dev_entities = get_all_device_entities(ent_reg, dev_reg, matching_device, include_disabled=False)
+                    attrs["state"] = resolve_device_state(self.hass, matching_device, dev_entities, attrs.get("state", "down"))
+                elif node.get("kind") == "endpoint" and mac_key and attrs.get("device_id"):
+                    # Self-heal previously cross-bound multi-NIC endpoints whose persisted device_id belongs to another MAC
+                    prev_dev = dev_reg.async_get(attrs["device_id"])
+                    if prev_dev and has_conflicting_mac(prev_dev, mac_key):
+                        attrs.pop("device_id", None)
+                        attrs.pop("entity_id", None)
+                        attrs.pop("domain", None)
+            except Exception as corr_err:
+                _LOGGER.error("Error correlating node %s (%s): %s", node_id, mac, corr_err)
             
             # Update last_seen tracking
             state_val = attrs.get("state", "down")
@@ -1968,13 +2577,11 @@ class TopologyEngine:
                     attrs["last_seen"] = time.time()
 
         # 7.6 Apply Config Flow Exclusions
-        import ipaddress
-        
-        exclude_macs = {m.strip().upper().replace(":", "").replace("-", "") for m in options.get("exclude_macs", "").split(",") if m.strip()}
+        exclude_macs = {normalize_mac(m) for m in str(options.get("exclude_macs", "")).split(",") if m.strip()}
         
         exclude_ips = []
         exclude_subnets = []
-        for val in options.get("exclude_ips", "").split(","):
+        for val in str(options.get("exclude_ips", "")).split(","):
             val = val.strip()
             if not val:
                 continue
@@ -1989,16 +2596,16 @@ class TopologyEngine:
                 except ValueError:
                     _LOGGER.warning("Invalid excluded IP address: %s", val)
                     
-        exclude_names = [n.strip().lower() for n in options.get("exclude_names", "").split(",") if n.strip()]
+        exclude_names = [n.strip().lower() for n in str(options.get("exclude_names", "")).split(",") if n.strip()]
         
         def is_excluded(mac_val, ip_val, name_val) -> bool:
             if mac_val:
-                norm_mac = mac_val.upper().replace(":", "").replace("-", "")
+                norm_mac = normalize_mac(mac_val)
                 if norm_mac in exclude_macs:
                     return True
-            if ip_val and ip_val != "Unknown":
+            if ip_val and str(ip_val) != "Unknown":
                 try:
-                    addr = ipaddress.ip_address(ip_val)
+                    addr = ipaddress.ip_address(str(ip_val))
                     if addr in exclude_ips:
                         return True
                     for net in exclude_subnets:
@@ -2007,7 +2614,7 @@ class TopologyEngine:
                 except ValueError:
                     pass
             if name_val:
-                n_lower = name_val.lower()
+                n_lower = str(name_val).lower()
                 for pattern in exclude_names:
                     if pattern in n_lower:
                         return True
@@ -2223,11 +2830,11 @@ class TopologyEngine:
         discovered_devices = []
         update_devices = {}
         for node_id, node in merged_nodes.items():
-            if node.get("kind") == "endpoint" and "mac" in node.get("attrs", {}):
+            if node.get("kind") == "endpoint" and node.get("attrs", {}).get("mac"):
                 attrs = node["attrs"]
-                mac = attrs["mac"].upper()
+                mac = str(attrs["mac"]).upper()
                 name = attrs.get("name")
-                ip = attrs.get("ip", "Unknown")
+                ip = str(attrs.get("ip") or "Unknown")
                 
                 # Find connected switch and port by tracing edges (src is endpoint, dst is switch)
                 switch_name = "Unknown"
@@ -2278,7 +2885,6 @@ class TopologyEngine:
     async def _async_ping_device(self, ip):
         """Ping a device to wake it up."""
         try:
-            import asyncio
             proc = await asyncio.create_subprocess_exec(
                 "ping", "-c", "1", "-W", "1", ip,
                 stdout=asyncio.subprocess.DEVNULL,
@@ -2294,12 +2900,11 @@ class TopologyEngine:
         try:
             device_registry = dr.async_get(self.hass)
             entity_registry = er.async_get(self.hass)
-            from .const import DOMAIN
             
             entry = self.hass.config_entries.async_get_entry(self.entry_id)
             options = entry.options if entry else {}
             
-            exclude_macs = {m.strip().upper().replace(":", "").replace("-", "") for m in options.get("exclude_macs", "").split(",") if m.strip()}
+            exclude_macs = {normalize_mac(m) for m in str(options.get("exclude_macs", "")).split(",") if m.strip()}
             
             # Build set of ALL active/known topology MACs, device IDs, and node names in merged_nodes
             topology_macs = set()
@@ -2310,7 +2915,7 @@ class TopologyEngine:
                 attrs = node.get("attrs", {})
                 mac_attr = attrs.get("mac")
                 if mac_attr:
-                    topology_macs.add(mac_attr.replace(":", "").replace("-", "").upper())
+                    topology_macs.add(normalize_mac(mac_attr))
                 dev_id_attr = attrs.get("device_id")
                 if dev_id_attr:
                     topology_device_ids.add(dev_id_attr)
@@ -2322,8 +2927,8 @@ class TopologyEngine:
                 if self.entry_id in get_device_config_entry_ids(dev):
                     dev_macs = []
                     for conn_type, conn_val in dev.connections:
-                        if conn_type == dr.CONNECTION_NETWORK_MAC:
-                            dev_macs.append(conn_val.replace(":", "").replace("-", "").upper())
+                        if conn_type == dr.CONNECTION_NETWORK_MAC and conn_val is not None:
+                            dev_macs.append(normalize_mac(conn_val))
                             
                     is_active = False
                     if dev.id in topology_device_ids:
@@ -2347,10 +2952,10 @@ class TopologyEngine:
                         should_remove = True
                         _LOGGER.info("Registry cleanup: Device %s is no longer in topology map. Removing...", dev.name)
                     # 3. If it has been renamed from a MAC-named entry
-                    elif dev.name and re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', dev.name):
-                        name_upper = dev.name.replace(":", "").replace("-", "").upper()
+                    elif dev.name and re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', str(dev.name)):
+                        name_upper = normalize_mac(dev.name)
                         for node in merged_nodes.values():
-                            n_mac = node.get("attrs", {}).get("mac", "").replace(":", "").replace("-", "").upper()
+                            n_mac = normalize_mac(node.get("attrs", {}).get("mac"))
                             if n_mac == name_upper:
                                 active_name = node.get("attrs", {}).get("name", "")
                                 if active_name and active_name != dev.name:
@@ -2404,47 +3009,121 @@ class TopologyEngine:
             _LOGGER.error("Failed to run device registry sync: %s", e)
 
     async def _async_fetch_switch_raw_data(self, name, client):
-        """Fetch all raw SNMP MIB tables/OIDs for a single switch concurrently."""
+        """Fetch raw SNMP MIB tables/OIDs for a single switch with bounded concurrency."""
+        sem = asyncio.Semaphore(MAX_SNMP_CONCURRENCY_PER_DEVICE)
+
+        async def _walk(oid: str, label: str):
+            async with sem:
+                try:
+                    res = await client._async_walk(oid)
+                    return res if isinstance(res, (list, tuple)) else []
+                except Exception as err:
+                    _LOGGER.debug("SNMP walk %s (%s) failed on %s: %s", label, oid, name, err)
+                    return None
+
+        async def _get(oid: str, label: str):
+            async with sem:
+                try:
+                    return await client._async_get_one(oid)
+                except Exception as err:
+                    _LOGGER.debug("SNMP get %s (%s) failed on %s: %s", label, oid, name, err)
+                    return None
+
         try:
-            results = await asyncio.gather(
-                client._async_walk(OID_ARP_MAC),                        # 0
-                client._async_walk("1.3.6.1.2.1.4.35.1.4"),              # 1
-                client._async_get_one(OID_BASE_MAC),                    # 2
-                client._async_get_one("1.3.6.1.2.1.1.1.0"),              # 3
-                client._async_walk("1.3.6.1.2.1.4.20.1.1"),              # 4
-                client._async_walk("1.3.6.1.2.1.31.1.1.1.1"),            # 5
-                client._async_walk("1.3.6.1.2.1.31.1.1.1.15"),           # 6
-                client._async_walk("1.3.6.1.2.1.2.2.1.5"),              # 7
-                client._async_walk(OID_LLDP_REM_SYS_NAME),              # 8
-                client._async_walk(OID_Q_FDB_PORT),                      # 9
-                client._async_walk(OID_FDB_PORT),                        # 10
-                client._async_walk("1.3.6.1.2.1.17.1.4.1.2"),           # 11
-                client._async_walk("1.3.6.1.2.1.2.2.1.6"),              # 12
-                client._async_walk("1.3.6.1.2.1.2.2.1.8"),              # 13
-                client._async_get_one("1.3.6.1.2.1.4.1.0"),             # 14
-                client._async_walk("1.0.8802.1.1.2.1.4.1.1.12"),         # 15
-                return_exceptions=True
+            # Phase 1: Core ARP, interface, LLDP neighbor, and Q-BRIDGE FDB tables
+            (
+                arp_mac,
+                arp_phys,
+                base_mac,
+                sys_descr,
+                sys_object_id,
+                ip_addrs,
+                if_names,
+                if_highspeeds,
+                if_speeds,
+                lldp_names,
+                lldp_rem_chassis,
+                lldp_caps,
+                q_fdb,
+                baseports,
+                if_macs,
+                if_operstatus,
+                ip_forwarding,
+            ) = await asyncio.gather(
+                _walk(OID_ARP_MAC, "arp_mac"),
+                _walk("1.3.6.1.2.1.4.35.1.4", "arp_phys"),
+                _get(OID_BASE_MAC, "base_mac"),
+                _get("1.3.6.1.2.1.1.1.0", "sys_descr"),
+                _get(OID_SYS_OBJECT_ID, "sys_object_id"),
+                _walk("1.3.6.1.2.1.4.20.1.1", "ip_addrs"),
+                _walk(OID_IF_NAME, "if_names"),
+                _walk("1.3.6.1.2.1.31.1.1.1.15", "if_highspeeds"),
+                _walk("1.3.6.1.2.1.2.2.1.5", "if_speeds"),
+                _walk(OID_LLDP_REM_SYS_NAME, "lldp_names"),
+                _walk(OID_LLDP_REM_CHASSIS_ID, "lldp_rem_chassis"),
+                _walk(OID_LLDP_REM_SYS_CAP_ENABLED, "lldp_caps"),
+                _walk(OID_Q_FDB_PORT, "q_fdb"),
+                _walk("1.3.6.1.2.1.17.1.4.1.2", "baseports"),
+                _walk("1.3.6.1.2.1.2.2.1.6", "if_macs"),
+                _walk("1.3.6.1.2.1.2.2.1.8", "if_operstatus"),
+                _get("1.3.6.1.2.1.4.1.0", "ip_forwarding"),
             )
-            def get_val(res):
-                return res if isinstance(res, (list, tuple)) or (res is not None and not isinstance(res, Exception)) else None
-                
+
+            # Phase 2: Conditional fallbacks & LLDP local-port resolution (only fetched when needed)
+            conditional_tasks: dict[str, asyncio.Future] = {}
+            if not q_fdb:
+                conditional_tasks["fdb"] = _walk(OID_FDB_PORT, "fdb")
+            if not if_names:
+                conditional_tasks["if_descrs"] = _walk(OID_IF_DESCR, "if_descrs")
+            if lldp_names or lldp_rem_chassis:
+                conditional_tasks["lldp_loc_port_id"] = _walk(OID_LLDP_LOC_PORT_ID, "lldp_loc_port_id")
+                conditional_tasks["lldp_loc_port_desc"] = _walk(OID_LLDP_LOC_PORT_DESC, "lldp_loc_port_desc")
+                if "if_descrs" not in conditional_tasks:
+                    conditional_tasks["if_descrs"] = _walk(OID_IF_DESCR, "if_descrs")
+            if is_aruba_instant_device(sys_descr, sys_object_id):
+                conditional_tasks["aruba_ai_ap_macs"] = _walk(OID_ARUBA_AI_AP_MAC, "aruba_ai_ap_macs")
+                conditional_tasks["aruba_ai_ap_names"] = _walk(OID_ARUBA_AI_AP_NAME, "aruba_ai_ap_names")
+                conditional_tasks["aruba_ai_ap_ips"] = _walk(OID_ARUBA_AI_AP_IP, "aruba_ai_ap_ips")
+                conditional_tasks["aruba_ai_client_macs"] = _walk(OID_ARUBA_AI_CLIENT_MAC, "aruba_ai_client_macs")
+                conditional_tasks["aruba_ai_client_ips"] = _walk(OID_ARUBA_AI_CLIENT_IP, "aruba_ai_client_ips")
+                conditional_tasks["aruba_ai_client_ap_ips"] = _walk(OID_ARUBA_AI_CLIENT_AP_IP, "aruba_ai_client_ap_ips")
+                conditional_tasks["aruba_ai_client_names"] = _walk(OID_ARUBA_AI_CLIENT_NAME, "aruba_ai_client_names")
+
+            conditional_results: dict[str, object] = {}
+            if conditional_tasks:
+                keys = list(conditional_tasks.keys())
+                vals = await asyncio.gather(*(conditional_tasks[k] for k in keys))
+                conditional_results = dict(zip(keys, vals))
+
             return {
-                "arp_mac": get_val(results[0]),
-                "arp_phys": get_val(results[1]),
-                "base_mac": results[2] if not isinstance(results[2], Exception) else None,
-                "sys_descr": results[3] if not isinstance(results[3], Exception) else None,
-                "ip_addrs": get_val(results[4]),
-                "if_names": get_val(results[5]),
-                "if_highspeeds": get_val(results[6]),
-                "if_speeds": get_val(results[7]),
-                "lldp_names": get_val(results[8]),
-                "q_fdb": get_val(results[9]),
-                "fdb": get_val(results[10]),
-                "baseports": get_val(results[11]),
-                "if_macs": get_val(results[12]),
-                "if_operstatus": get_val(results[13]),
-                "ip_forwarding": results[14] if not isinstance(results[14], Exception) else None,
-                "lldp_caps": get_val(results[15])
+                "arp_mac": arp_mac,
+                "arp_phys": arp_phys,
+                "base_mac": base_mac,
+                "sys_descr": sys_descr,
+                "sys_object_id": sys_object_id,
+                "ip_addrs": ip_addrs,
+                "if_names": if_names,
+                "if_descrs": conditional_results.get("if_descrs"),
+                "if_highspeeds": if_highspeeds,
+                "if_speeds": if_speeds,
+                "lldp_names": lldp_names,
+                "lldp_rem_chassis": lldp_rem_chassis,
+                "lldp_loc_port_id": conditional_results.get("lldp_loc_port_id"),
+                "lldp_loc_port_desc": conditional_results.get("lldp_loc_port_desc"),
+                "q_fdb": q_fdb,
+                "fdb": conditional_results.get("fdb", [] if q_fdb else None),
+                "baseports": baseports,
+                "if_macs": if_macs,
+                "if_operstatus": if_operstatus,
+                "ip_forwarding": ip_forwarding,
+                "aruba_ai_ap_macs": conditional_results.get("aruba_ai_ap_macs"),
+                "aruba_ai_ap_names": conditional_results.get("aruba_ai_ap_names"),
+                "aruba_ai_ap_ips": conditional_results.get("aruba_ai_ap_ips"),
+                "aruba_ai_client_macs": conditional_results.get("aruba_ai_client_macs"),
+                "aruba_ai_client_ips": conditional_results.get("aruba_ai_client_ips"),
+                "aruba_ai_client_ap_ips": conditional_results.get("aruba_ai_client_ap_ips"),
+                "aruba_ai_client_names": conditional_results.get("aruba_ai_client_names"),
+                "lldp_caps": lldp_caps,
             }
         except Exception as e:
             _LOGGER.error("Fatal error during parallel SNMP query for %s: %s", name, e)

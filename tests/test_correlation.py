@@ -48,8 +48,10 @@ mock_cv.config_entry_only_config_schema = lambda domain: MagicMock()
 ha = types.ModuleType("homeassistant")
 ha_core = types.ModuleType("homeassistant.core")
 ha_core.HomeAssistant = MockHomeAssistant
+ha_core.callback = lambda f: f
 
 ha_components = types.ModuleType("homeassistant.components")
+ha_components.__path__ = []
 ha_components_ws = types.ModuleType("homeassistant.components.websocket_api")
 ha_components_ws.websocket_command = lambda schema: lambda f: f
 ha_components_ws.require_admin = lambda f: f
@@ -59,10 +61,15 @@ ha_components_ws.ActiveConnection = MagicMock
 ha_components_http = types.ModuleType("homeassistant.components.http")
 ha_components_http.StaticPathConfig = MagicMock
 
+ha_components_dt = types.ModuleType("homeassistant.components.device_tracker")
+ha_components_dt.SourceType = MagicMock()
+ha_components_dt.TrackerEntity = object
+
 ha_config_entries = types.ModuleType("homeassistant.config_entries")
 ha_config_entries.ConfigEntry = MagicMock
 
 ha_helpers = types.ModuleType("homeassistant.helpers")
+ha_helpers.__path__ = []
 ha_helpers.device_registry = mock_dr
 ha_helpers.entity_registry = mock_er
 ha_helpers.storage = mock_storage
@@ -73,18 +80,25 @@ ha_helpers_er = types.ModuleType("homeassistant.helpers.entity_registry")
 ha_helpers_storage = types.ModuleType("homeassistant.helpers.storage")
 ha_helpers_storage.Store = MockStore
 ha_helpers_cv = mock_cv
+ha_helpers_dispatcher = types.ModuleType("homeassistant.helpers.dispatcher")
+ha_helpers_dispatcher.async_dispatcher_connect = MagicMock()
+ha_helpers_ep = types.ModuleType("homeassistant.helpers.entity_platform")
+ha_helpers_ep.AddEntitiesCallback = MagicMock
 
 sys.modules['homeassistant'] = ha
 sys.modules['homeassistant.core'] = ha_core
 sys.modules['homeassistant.components'] = ha_components
 sys.modules['homeassistant.components.websocket_api'] = ha_components_ws
 sys.modules['homeassistant.components.http'] = ha_components_http
+sys.modules['homeassistant.components.device_tracker'] = ha_components_dt
 sys.modules['homeassistant.config_entries'] = ha_config_entries
 sys.modules['homeassistant.helpers'] = ha_helpers
 sys.modules['homeassistant.helpers.device_registry'] = ha_helpers_dr
 sys.modules['homeassistant.helpers.entity_registry'] = ha_helpers_er
 sys.modules['homeassistant.helpers.storage'] = ha_helpers_storage
 sys.modules['homeassistant.helpers.config_validation'] = ha_helpers_cv
+sys.modules['homeassistant.helpers.dispatcher'] = ha_helpers_dispatcher
+sys.modules['homeassistant.helpers.entity_platform'] = ha_helpers_ep
 
 from custom_components.snmp_network_manager.topology import (  # noqa: E402
     find_correlated_device,
@@ -514,6 +528,445 @@ class TestCorrelation(unittest.TestCase):
         conn = MagicMock()
         asyncio.run(websocket_get_topology(self.hass, conn, {"id": 1, "type": "snmp_network_manager/get_topology"}))
         conn.send_result.assert_called_once()
+
+    def test_non_string_entity_unique_id_and_helpers(self):
+        from custom_components.snmp_network_manager.topology import (
+            format_friendly_name,
+            normalize_mac,
+            normalize_name,
+        )
+
+        int_ent = MockEntity("sensor.int_uid", "int_dev", "upnp", 98765)
+        self.entities[int_ent.entity_id] = int_ent
+        int_dev = MockDevice(
+            id="int_dev",
+            name=None,
+            connections={("mac", 54321)},
+            identifiers={("upnp", 12345)},
+        )
+        self.devices["int_dev"] = int_dev
+
+        self.assertIsNone(find_correlated_device(self.hass, "AA:BB:CC:DD:EE:FF", "10.0.12.99", "Router"))
+        self.assertEqual(normalize_mac(12345), "12345")
+        self.assertEqual(normalize_mac(None), "")
+        self.assertEqual(normalize_mac(True), "")
+        self.assertEqual(normalize_name(12345), "12345")
+        self.assertEqual(format_friendly_name(12345), "12345")
+
+    def test_parse_mac_and_parse_ip_binary_pysnmp_values(self):
+        from custom_components.snmp_network_manager.topology import parse_ip, parse_mac
+
+        class FakeOctetString:
+            def __init__(self, raw: bytes, pretty: str = ""):
+                self._raw = raw
+                self._pretty = pretty
+
+            def asOctets(self):
+                return self._raw
+
+            def prettyPrint(self):
+                return self._pretty
+
+            def __str__(self):
+                return self._raw.decode("latin-1")
+
+        # Binary MAC starting with 0x20 (space) and ending with 0x0A (newline)
+        ws_mac = FakeOctetString(b"\x20\xa4\x3c\x11\x22\x0a", "0x20a43c11220a")
+        self.assertEqual(parse_mac(ws_mac), "20:A4:3C:11:22:0A")
+        self.assertEqual(parse_mac("0x186472001122"), "18:64:72:00:11:22")
+        self.assertEqual(parse_mac(12345), "")
+
+        # PySNMP IpAddress whose __str__() is raw 4-byte Latin-1
+        ip_obj = FakeOctetString(b"\xc0\xa8\x0a\x32", "192.168.10.50")
+        self.assertEqual(parse_ip(ip_obj), "192.168.10.50")
+        self.assertEqual(parse_ip("10.0.12.1"), "10.0.12.1")
+        self.assertEqual(parse_ip(12345), "")
+
+    def test_resolve_lldp_local_port_cisco_ios_xe(self):
+        from custom_components.snmp_network_manager.topology import resolve_lldp_local_port
+
+        ifname_map = {10105: "Gi1/0/5"}
+        ifdescr_map = {10105: "GigabitEthernet1/0/5"}
+        baseport_map = {5: 10105}
+
+        # Direct match via lldpLocPortId
+        port_key, display, if_idx = resolve_lldp_local_port(
+            5, {5: "Gi1/0/5"}, {5: "GigabitEthernet1/0/5"}, ifname_map, ifdescr_map, baseport_map
+        )
+        self.assertEqual((port_key, display, if_idx), ("Gi1/0/5", "Gi1/0/5", 10105))
+
+        # Match via lldpLocPortDesc when lldpLocPortId is absent
+        port_key2, display2, if_idx2 = resolve_lldp_local_port(
+            5, {}, {5: "GigabitEthernet1/0/5"}, ifname_map, ifdescr_map, {}
+        )
+        self.assertEqual((port_key2, display2, if_idx2), ("Gi1/0/5", "Gi1/0/5", 10105))
+
+        # Fallback via dot1dBasePortIfIndex when lldpLocPortTable is empty
+        port_key3, display3, if_idx3 = resolve_lldp_local_port(
+            5, {}, {}, ifname_map, {}, baseport_map
+        )
+        self.assertEqual((port_key3, display3, if_idx3), ("Gi1/0/5", "Gi1/0/5", 10105))
+
+    def test_multi_nic_does_not_cross_bind_to_conflicting_mac_device(self):
+        from custom_components.snmp_network_manager.topology import has_conflicting_mac
+
+        # HA device_tracker bound to the Wi-Fi NIC only
+        wifi_tracker_dev = MockDevice(
+            id="laptop_wifi_dev",
+            name="Amy Worklaptop",
+            connections={(mock_dr.CONNECTION_NETWORK_MAC, "40:c7:3c:45:d5:71")},
+            identifiers={("unifi", "40:c7:3c:45:d5:71")},
+        )
+        self.devices["laptop_wifi_dev"] = wifi_tracker_dev
+        tracker_ent = MockEntity(
+            "device_tracker.usintalphdb4n94",
+            "laptop_wifi_dev",
+            "unifi",
+            "40:c7:3c:45:d5:71",
+        )
+        self.entities[tracker_ent.entity_id] = tracker_ent
+
+        mock_state = MagicMock()
+        mock_state.entity_id = "device_tracker.usintalphdb4n94"
+        mock_state.state = "home"
+        mock_state.attributes = {"ip": "10.0.12.231"}
+        self.hass.states.async_all.return_value = [mock_state]
+
+        # Wi-Fi NIC matches its own tracker cleanly
+        self.assertFalse(has_conflicting_mac(wifi_tracker_dev, "40C73C45D571"))
+        matched_wifi = find_correlated_device(
+            self.hass, "40:C7:3C:45:D5:71", "10.0.12.231", "Amy Worklaptop"
+        )
+        self.assertEqual(matched_wifi, wifi_tracker_dev)
+
+        # Wired NIC with a different MAC must NOT cross-bind to the Wi-Fi tracker by name or IP
+        self.assertTrue(has_conflicting_mac(wifi_tracker_dev, "D4A2CD1F88A6"))
+        matched_wired = find_correlated_device(
+            self.hass, "D4:A2:CD:1F:88:A6", "10.0.12.231", "Amy Worklaptop"
+        )
+        self.assertIsNone(matched_wired)
+
+        # Cloud/non-MAC device (no CONNECTION_NETWORK_MAC) still correlates by name
+        cloud_dev = MockDevice(
+            id="cloud_laptop_dev",
+            name="Cloud Worklaptop",
+            identifiers={("mobile_app", "uuid_123456")},
+        )
+        self.devices["cloud_laptop_dev"] = cloud_dev
+        self.assertFalse(has_conflicting_mac(cloud_dev, "D4A2CD1F88A6"))
+        matched_cloud = find_correlated_device(
+            self.hass, "D4:A2:CD:1F:88:A6", "Unknown", "Cloud Worklaptop"
+        )
+        self.assertEqual(matched_cloud, cloud_dev)
+
+    def test_fetch_topology_fdb_timeout_retry_and_lldp_non_clobber(self):
+        import asyncio
+        from unittest.mock import patch
+        from custom_components.snmp_network_manager.topology import (
+            OID_BASE_MAC,
+            OID_FDB_PORT,
+            OID_IF_DESCR,
+            OID_IF_NAME,
+            OID_LLDP_LOC_PORT_ID,
+            OID_LLDP_REM_CHASSIS_ID,
+            OID_LLDP_REM_SYS_CAP_ENABLED,
+            OID_LLDP_REM_SYS_NAME,
+            OID_Q_FDB_PORT,
+            TopologyEngine,
+        )
+
+        # Poll 1: Q-BRIDGE times out -> must NOT permanently blacklist FDB
+        # Poll 2: Q-BRIDGE succeeds + Catalyst LLDP port 5 -> Gi1/0/5 links AP without clobbering AP node
+        poll_count = {"n": 0}
+
+        class FakeClient:
+            def __init__(self, host, mode):
+                self.host = host
+                self.mode = mode
+
+            async def _async_get_one(self, oid):
+                if oid == OID_BASE_MAC:
+                    return "AA:11:22:33:44:55" if self.mode == "sw" else "BB:11:22:33:44:55"
+                if oid == "1.3.6.1.2.1.1.1.0":
+                    return "Cisco Catalyst Switch" if self.mode == "sw" else "ArubaOS (MODEL: 535)"
+                return None
+
+            async def _async_walk(self, oid):
+                if self.mode == "ap":
+                    if oid == OID_IF_NAME:
+                        return [(f"{OID_IF_NAME}.1", "Eth0")]
+                    return []
+                # Switch mode
+                if oid == OID_IF_NAME:
+                    return []  # Force ifDescr fallback
+                if oid == OID_IF_DESCR:
+                    return [(f"{OID_IF_DESCR}.10105", "Gi1/0/5")]
+                if oid == "1.3.6.1.2.1.17.1.4.1.2":
+                    return [("1.3.6.1.2.1.17.1.4.1.2.5", "10105")]
+                if oid == OID_LLDP_REM_SYS_NAME:
+                    return [(f"{OID_LLDP_REM_SYS_NAME}.0.5.1", "AP-LivingRoom")]
+                if oid == OID_LLDP_REM_CHASSIS_ID:
+                    return [(f"{OID_LLDP_REM_CHASSIS_ID}.0.5.1", "BB:11:22:33:44:55")]
+                if oid == OID_LLDP_REM_SYS_CAP_ENABLED:
+                    return [(f"{OID_LLDP_REM_SYS_CAP_ENABLED}.0.5.1", b"\x14")]
+                if oid == OID_LLDP_LOC_PORT_ID:
+                    return [(f"{OID_LLDP_LOC_PORT_ID}.5", "Gi1/0/5")]
+                if oid == OID_Q_FDB_PORT:
+                    if poll_count["n"] == 1:
+                        raise TimeoutError("transient timeout")
+                    # Client CC:DD:EE:01:02:03 learned on bridge port 5 (Gi1/0/5)
+                    return [(f"{OID_Q_FDB_PORT}.1.204.221.238.1.2.3", "5")]
+                if oid == OID_FDB_PORT:
+                    return []
+                return []
+
+        sw_entry = MagicMock()
+        sw_entry.title = "Core Switch"
+        sw_entry.data = {"host": "10.0.0.1"}
+        sw_entry.runtime_data = MagicMock(client=FakeClient("10.0.0.1", "sw"))
+
+        ap_entry = MagicMock()
+        ap_entry.title = "AP-LivingRoom"
+        ap_entry.data = {"host": "10.0.0.2"}
+        ap_entry.runtime_data = MagicMock(client=FakeClient("10.0.0.2", "ap"))
+
+        self.hass.config_entries = MagicMock()
+        self.hass.config_entries.async_entries.return_value = [ap_entry, sw_entry]
+        self.hass.config_entries.async_get_entry.return_value = None
+        self.hass.states.async_all.return_value = []
+
+        engine = TopologyEngine(self.hass, entry_id=None)
+
+        with patch("custom_components.snmp_network_manager.topology.read_local_arp", return_value={}):
+            poll_count["n"] = 1
+            asyncio.run(engine.fetch_topology())
+            # Transient timeout must NOT blacklist Core Switch
+            self.assertNotIn("Core Switch", engine.unsupported_fdb_devices)
+
+            poll_count["n"] = 2
+            snap = asyncio.run(engine.fetch_topology())
+
+        graph = snap["graph"]
+        nodes = graph["nodes"]
+        edges = graph["edges"]
+
+        # AP node should retain its configured IP (not clobbered by LLDP) and be preserved despite known_macs
+        ap_nodes = [n for nid, n in nodes.items() if n.get("attrs", {}).get("is_ap")]
+        self.assertEqual(len(ap_nodes), 1)
+        self.assertEqual(ap_nodes[0]["attrs"]["ip"], "10.0.0.2")
+
+        # Client on Gi1/0/5 should be mapped directly to the AP (not Core Switch) because lldpLocPortId matched!
+        client_edges = [e for e in edges if e.get("src") == "endpoint:CC:DD:EE:01:02:03"]
+        self.assertEqual(len(client_edges), 1)
+        self.assertTrue(client_edges[0]["dst"].startswith("device:ap:"))
+        self.assertEqual(client_edges[0]["attrs"].get("type"), "wifi")
+
+    def test_device_tracker_device_info_dataclass_no_subscript_mutation(self):
+        from dataclasses import dataclass
+        from unittest.mock import patch
+        import custom_components.snmp_network_manager.device_tracker as dt_mod
+
+        @dataclass
+        class StrictDeviceInfo:
+            connections: set | None = None
+            identifiers: set | None = None
+            name: str | None = None
+            via_device_id: str | None = None
+
+        switch_dev = MockDevice(
+            id="switch_dev_123",
+            name="Core Switch",
+            identifiers={("snmp_switch_manager", "10.0.0.1")},
+        )
+        self.devices["switch_dev_123"] = switch_dev
+        dt_mod._SWITCH_DEVICE_ID_CACHE.clear()
+
+        tracker = dt_mod.SnmpDeviceTracker(
+            "entry_1",
+            {
+                "mac": "AA:BB:CC:DD:EE:FF",
+                "name": "Test Client",
+                "ip": "10.0.0.50",
+                "switch_name": "Core Switch",
+                "port_name": "Gi1/0/1",
+            },
+        )
+        tracker.hass = self.hass
+
+        with patch.object(dt_mod.dr, "DeviceInfo", StrictDeviceInfo):
+            info_with_switch = tracker.device_info
+            self.assertEqual(info_with_switch.via_device_id, "switch_dev_123")
+            self.assertEqual(info_with_switch.name, "Test Client")
+
+            tracker._switch_name = "Unknown"
+            info_without_switch = tracker.device_info
+            self.assertIsNone(info_without_switch.via_device_id)
+
+    def test_aruba_instant_ai_ap_mib_mapping_and_strict_fdb_index(self):
+        import asyncio
+        from unittest.mock import patch
+        from custom_components.snmp_network_manager.topology import (
+            OID_ARUBA_AI_AP_IP,
+            OID_ARUBA_AI_AP_MAC,
+            OID_ARUBA_AI_AP_NAME,
+            OID_ARUBA_AI_CLIENT_AP_IP,
+            OID_ARUBA_AI_CLIENT_IP,
+            OID_ARUBA_AI_CLIENT_MAC,
+            OID_ARUBA_AI_CLIENT_NAME,
+            OID_BASE_MAC,
+            OID_IF_NAME,
+            OID_LLDP_LOC_PORT_ID,
+            OID_LLDP_REM_CHASSIS_ID,
+            OID_LLDP_REM_SYS_CAP_ENABLED,
+            OID_LLDP_REM_SYS_NAME,
+            OID_Q_FDB_PORT,
+            OID_SYS_OBJECT_ID,
+            TopologyEngine,
+            is_aruba_instant_device,
+            parse_aruba_instant_tables,
+        )
+
+        self.assertTrue(
+            is_aruba_instant_device(
+                "AOS-8 (MODEL: 535), Version 8.13.3.1-8.13.3.1 LSR",
+                ".1.3.6.1.4.1.14823.1.2.102",
+            )
+        )
+        self.assertFalse(is_aruba_instant_device("Cisco IOS-XE", ".1.3.6.1.4.1.9.1.2694"))
+
+        aps, clients = parse_aruba_instant_tables(
+            [(f"{OID_ARUBA_AI_AP_MAC}.1", b"\xbc\x9f\xe4\xc7\xa4\x08")],
+            [(f"{OID_ARUBA_AI_AP_NAME}.1", "Aruba Main")],
+            [(f"{OID_ARUBA_AI_AP_IP}.1", "192.168.84.41")],
+            [(f"{OID_ARUBA_AI_CLIENT_MAC}.10.20.30.163.216.101", b"\x0a\x14\x1e\xa3\xd8\x65")],
+            [(f"{OID_ARUBA_AI_CLIENT_IP}.10.20.30.163.216.101", "192.168.84.101")],
+            [(f"{OID_ARUBA_AI_CLIENT_AP_IP}.10.20.30.163.216.101", "192.168.84.41")],
+            [(f"{OID_ARUBA_AI_CLIENT_NAME}.10.20.30.163.216.101", "iphone-living")],
+        )
+        self.assertIn("192.168.84.41", aps)
+        self.assertIn("0A141EA3D865", clients)
+        self.assertEqual(clients["0A141EA3D865"]["ap_ip"], "192.168.84.41")
+
+        # Full TopologyEngine test: Catalyst C9200L + Aruba Master (.41) + Aruba Member (.43)
+        class FakeArubaClient:
+            def __init__(self, host, role):
+                self.host = host
+                self.role = role
+
+            async def _async_get_one(self, oid):
+                if oid == OID_BASE_MAC:
+                    return {
+                        "cat": "AA:00:00:00:00:01",
+                        "ap_main": "BC:9F:E4:C7:A4:08",
+                        "ap_tv": "BC:9F:E4:C7:9F:0A",
+                    }[self.role]
+                if oid == "1.3.6.1.2.1.1.1.0":
+                    if self.role == "cat":
+                        return "Cisco Catalyst C9200L IOS-XE 17.9.5"
+                    return "AOS-8 (MODEL: 535), Version 8.13.3.1-8.13.3.1 LSR"
+                if oid == OID_SYS_OBJECT_ID:
+                    return ".1.3.6.1.4.1.9.1.2694" if self.role == "cat" else ".1.3.6.1.4.1.14823.1.2.102"
+                return None
+
+            async def _async_walk(self, oid):
+                if self.role == "cat":
+                    if oid == OID_IF_NAME:
+                        return [(f"{OID_IF_NAME}.2", "Gi1/0/2"), (f"{OID_IF_NAME}.3", "Gi1/0/3")]
+                    if oid == OID_LLDP_LOC_PORT_ID:
+                        return [(f"{OID_LLDP_LOC_PORT_ID}.2", "Gi1/0/2"), (f"{OID_LLDP_LOC_PORT_ID}.3", "Gi1/0/3")]
+                    if oid == OID_LLDP_REM_SYS_NAME:
+                        return [
+                            (f"{OID_LLDP_REM_SYS_NAME}.0.2.18", "Aruba Main"),
+                            (f"{OID_LLDP_REM_SYS_NAME}.0.3.19", "Aruba TV Room"),
+                        ]
+                    if oid == OID_LLDP_REM_CHASSIS_ID:
+                        return [
+                            (f"{OID_LLDP_REM_CHASSIS_ID}.0.2.18", b"\xbc\x9f\xe4\xc7\xa4\x08"),
+                            (f"{OID_LLDP_REM_CHASSIS_ID}.0.3.19", b"\xbc\x9f\xe4\xc7\x9f\x0a"),
+                        ]
+                    if oid == OID_LLDP_REM_SYS_CAP_ENABLED:
+                        return [
+                            (f"{OID_LLDP_REM_SYS_CAP_ENABLED}.0.2.18", b"\x10\x00"),
+                            (f"{OID_LLDP_REM_SYS_CAP_ENABLED}.0.3.19", b"\x10\x00"),
+                        ]
+                    if oid == OID_Q_FDB_PORT:
+                        # Both Wi-Fi clients seen on Catalyst uplink Gi1/0/2 + one misaligned bogus OID (8 suffix parts)
+                        return [
+                            (f"{OID_Q_FDB_PORT}.1.10.20.30.163.216.101", "2"),
+                            (f"{OID_Q_FDB_PORT}.1.10.20.30.74.193.52", "2"),
+                            (f"{OID_Q_FDB_PORT}.1.99.228.249.240.160.10.20", "2"),
+                        ]
+                    return []
+
+                if self.role == "ap_main":
+                    if oid == OID_ARUBA_AI_AP_MAC:
+                        return [
+                            (f"{OID_ARUBA_AI_AP_MAC}.1", b"\xbc\x9f\xe4\xc7\xa4\x08"),
+                            (f"{OID_ARUBA_AI_AP_MAC}.2", b"\xbc\x9f\xe4\xc7\x9f\x0a"),
+                        ]
+                    if oid == OID_ARUBA_AI_AP_NAME:
+                        return [
+                            (f"{OID_ARUBA_AI_AP_NAME}.1", "Aruba Main"),
+                            (f"{OID_ARUBA_AI_AP_NAME}.2", "Aruba TV Room"),
+                        ]
+                    if oid == OID_ARUBA_AI_AP_IP:
+                        return [
+                            (f"{OID_ARUBA_AI_AP_IP}.1", "192.168.84.41"),
+                            (f"{OID_ARUBA_AI_AP_IP}.2", "192.168.84.43"),
+                        ]
+                    if oid == OID_ARUBA_AI_CLIENT_MAC:
+                        return [
+                            (f"{OID_ARUBA_AI_CLIENT_MAC}.10.20.30.163.216.101", b"\x0a\x14\x1e\xa3\xd8\x65"),
+                            (f"{OID_ARUBA_AI_CLIENT_MAC}.10.20.30.74.193.52", b"\x0a\x14\x1e\x4a\xc1\x34"),
+                        ]
+                    if oid == OID_ARUBA_AI_CLIENT_IP:
+                        return [
+                            (f"{OID_ARUBA_AI_CLIENT_IP}.10.20.30.163.216.101", "192.168.84.101"),
+                            (f"{OID_ARUBA_AI_CLIENT_IP}.10.20.30.74.193.52", "192.168.84.102"),
+                        ]
+                    if oid == OID_ARUBA_AI_CLIENT_AP_IP:
+                        return [
+                            (f"{OID_ARUBA_AI_CLIENT_AP_IP}.10.20.30.163.216.101", "192.168.84.41"),
+                            (f"{OID_ARUBA_AI_CLIENT_AP_IP}.10.20.30.74.193.52", "192.168.84.43"),
+                        ]
+                    if oid == OID_ARUBA_AI_CLIENT_NAME:
+                        return [
+                            (f"{OID_ARUBA_AI_CLIENT_NAME}.10.20.30.163.216.101", "main-phone"),
+                            (f"{OID_ARUBA_AI_CLIENT_NAME}.10.20.30.74.193.52", "tv-tablet"),
+                        ]
+                return []
+
+        cat_entry = MagicMock(title="Catalyst C9200L", data={"host": "192.168.84.2"})
+        cat_entry.runtime_data = MagicMock(client=FakeArubaClient("192.168.84.2", "cat"))
+        ap_main_entry = MagicMock(title="Aruba Main", data={"host": "192.168.84.41"})
+        ap_main_entry.runtime_data = MagicMock(client=FakeArubaClient("192.168.84.41", "ap_main"))
+        ap_tv_entry = MagicMock(title="Aruba TV Room", data={"host": "192.168.84.43"})
+        ap_tv_entry.runtime_data = MagicMock(client=FakeArubaClient("192.168.84.43", "ap_tv"))
+
+        self.hass.config_entries = MagicMock()
+        self.hass.config_entries.async_entries.return_value = [cat_entry, ap_main_entry, ap_tv_entry]
+        self.hass.config_entries.async_get_entry.return_value = None
+        self.hass.states.async_all.return_value = []
+
+        engine = TopologyEngine(self.hass, entry_id=None)
+        with patch("custom_components.snmp_network_manager.topology.read_local_arp", return_value={}):
+            snap = asyncio.run(engine.fetch_topology())
+
+        nodes = snap["graph"]["nodes"]
+        edges = snap["graph"]["edges"]
+
+        # Misaligned 8-part Q-BRIDGE OID must NOT create phantom endpoint E4:F9:F0:A0:0A:14
+        self.assertNotIn("endpoint:E4:F9:F0:A0:0A:14", nodes)
+
+        # Client 1 -> Aruba Main (.41), Client 2 -> Aruba TV Room (.43), both type == "wifi"
+        c1_edges = [e for e in edges if e.get("src") == "endpoint:0A:14:1E:A3:D8:65"]
+        c2_edges = [e for e in edges if e.get("src") == "endpoint:0A:14:1E:4A:C1:34"]
+        self.assertEqual(len(c1_edges), 1)
+        self.assertEqual(len(c2_edges), 1)
+        self.assertEqual(c1_edges[0]["attrs"].get("type"), "wifi")
+        self.assertEqual(c2_edges[0]["attrs"].get("type"), "wifi")
+        self.assertEqual(nodes[c1_edges[0]["dst"]]["attrs"]["ip"], "192.168.84.41")
+        self.assertEqual(nodes[c2_edges[0]["dst"]]["attrs"]["ip"], "192.168.84.43")
 
 
 if __name__ == "__main__":

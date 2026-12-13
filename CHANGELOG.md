@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-13
+
+### ✨ Added
+- 🔌 **Multi-NIC Network Interfaces Section (`snmp-network-manager-card.js`)**: The Device Details modal now groups sibling endpoints (same linked HA device or same name) into a **Network Interfaces** list showing each NIC's Wi-Fi/Wired type, MAC, IP, state, and switch/AP port, with a **View** button to jump between NICs and an overall best-state header badge.
+- 📡 **Aruba Instant (`AI-AP-MIB`) Wireless Client Mapping (`topology.py`)**: Automatically detects Aruba Instant APs/Virtual Controllers (`sysObjectID` `1.3.6.1.4.1.14823.*` / `AOS-8`) and walks `aiAccessPointTable` and `aiClientTable` to map Wi-Fi clients directly to their associated AP nodes (fixing `#4`).
+
+### ⚡ Improved
+- 🔌 **Bounded SNMP Concurrency & Conditional Fallbacks (`topology.py`)**: Throttled per-device SNMP queries to 4 concurrent streams to avoid overwhelming embedded switch agents, added `ifDescr` fallback when `ifName` is empty, only walked `BRIDGE-MIB` when `Q-BRIDGE-MIB` returns empty, and replaced single-strike `unsupported_fdb_devices` blacklisting with error-aware retry tracking.
+- 🗺️ **Enterprise LLDP Port & Chassis Resolution (`topology.py`)**: Added IEEE 802.1AB `lldpLocPortId` / `lldpLocPortDesc` + `dot1dBasePortIfIndex` local-port resolution (fixing Cisco IOS-XE `local_port` vs `ifIndex` mismatches), `lldpRemChassisId` neighbor matching, non-clobbering LLDP node updates, and cycle-safe FDB fallback linking for unlinked switches and APs.
+
+### 🐛 Fixed
+- 🛡️ **Non-String Registry Identifier & Connection Crashes (`__init__.py`, `topology.py`, `device_tracker.py`)**: Hardened MAC/name normalization, device correlation, and topology enrichment against integer, `None`, and non-string Home Assistant `identifiers`, `connections`, `unique_id`, and node attributes (fixing `#2` and `#3`), and guarded Step 7.5 per-node correlation against aborting snapshot saves.
+- 📡 **Binary PySNMP `IpAddress` & `OctetString` Parsing (`topology.py`)**: Added `parse_ip()` and updated `parse_mac()` to read `asOctets()` before string stripping so binary MACs starting/ending with whitespace bytes (`0x20`, `0x0A`) and PySNMP `IpAddress` values decode cleanly.
+- 💻 **Multi-NIC Cross-Binding Isolation (`topology.py`)**: Prevented secondary NICs on multi-NIC devices (e.g., an unplugged wired Ethernet dock MAC) from cross-binding by name or IP to an HA `device_tracker` bound to a different NIC's MAC address, and self-healed stale cross-bound attributes so each NIC tracks its own IP, state, and `last_seen` independently.
+- 📶 **Preserved Monitored AP Nodes Across Polls (`topology.py`)**: Restricted `known_macs` node cleanup strictly to `endpoint` nodes so SNMP-monitored Access Points are never deleted on subsequent polls.
+- 🧩 **Home Assistant `DeviceInfo` Dataclass Compatibility (`device_tracker.py`)**: Passed `via_device_id` directly as a keyword argument to `dr.DeviceInfo(...)` instead of mutating `info["via_device_id"]`, resolving the Home Assistant 2027.12 deprecation warning.
+- 🧹 **Strict FDB OID Index Validation (`topology.py`)**: Validated exact `Q-BRIDGE-MIB` (7-part) and `BRIDGE-MIB` (6-part) OID index suffixes and `0–255` octet bounds so misaligned enterprise FDB rows cannot produce phantom endpoint MACs.
+
 ## [0.1.6] - 2026-11-14
 
 ### Fixed
