@@ -81,3 +81,16 @@ upstream PR.
 - The HA test stubs set `TrackerEntity = object`; a `ScannerEntity = object` stub means base-class
   behaviour (state) is not exercised by the unit tests. Test `is_connected` and the attributes directly;
   the real state mapping is checked live in V3.
+
+## Review log
+
+- CP1 (e32b40b..9e76bc9): implementer Antigravity Gemini 4 Hydrogen (T1 9758873, T2 880bb51, T3 9e76bc9).
+  Pre-review Sonnet: PASS (V1 re-run: ruff clean, compileall OK, 35 tests OK). Codex out of credits →
+  Opus review: APPROVED, no blocking findings (checked against HA 2026.12.3 entity/entity_platform code).
+- Follow-up notes (non-blocking):
+  - F1: `async_update_state` keeps the last IP when a poll has no IP (old code could write `None`). Unplanned
+    but accepted.
+  - F2: missing `state` → `home` at init but `not_home` on poll (pre-existing); topology always sets `state`.
+  - F3: connected trackers with a real IP are now reported to HA DHCP discovery (standard ScannerEntity);
+    may show "discovered" prompts after install. Watch during V3.
+  - F4: unit tests stub ScannerEntity, so the real state mapping is only checked live (V3).
