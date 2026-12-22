@@ -1,7 +1,7 @@
 """Support for SNMP Network Manager device trackers."""
 import logging
 import re
-from homeassistant.components.device_tracker import SourceType, TrackerEntity
+from homeassistant.components.device_tracker import ScannerEntity, SourceType
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers import device_registry as dr
 from homeassistant.core import HomeAssistant, callback
@@ -116,7 +116,8 @@ async def async_setup_entry(
                             "name": attrs.get("name"),
                             "ip": attrs.get("ip", "Unknown"),
                             "switch_name": switch_name,
-                            "port_name": port_name
+                            "port_name": port_name,
+                            "state": attrs.get("state"),
                         })
                 if initial_devices:
                     async_add_tracker(initial_devices)
@@ -124,8 +125,18 @@ async def async_setup_entry(
             _LOGGER.error("Failed to load initial device trackers from snapshot: %s", e)
 
 
-class SnmpDeviceTracker(TrackerEntity):
+def _format_mac_address(mac: str) -> str:
+    """Format a MAC address as lowercase colon-separated octets."""
+    norm = normalize_mac(mac)
+    if len(norm) == 12:
+        return ":".join(norm[i : i + 2] for i in range(0, 12, 2)).lower()
+    return mac.lower()
+
+
+class SnmpDeviceTracker(ScannerEntity):
     """Representation of a device tracked via SNMP."""
+
+    _attr_entity_registry_enabled_default = True
 
     def __init__(self, entry_id: str, device_info_dict: dict):
         """Initialize the tracker."""
@@ -135,10 +146,18 @@ class SnmpDeviceTracker(TrackerEntity):
         self._ip = str(device_info_dict.get("ip") or "Unknown")
         self._switch_name = str(device_info_dict.get("switch_name") or "Unknown")
         self._port_name = str(device_info_dict.get("port_name") or "Unknown")
-        self._state = "home"
-        
+        init_state = device_info_dict.get("state")
+        self._state = "not_home" if init_state in ("down", "away") else "home"
+
         self._attr_unique_id = f"{entry_id}_tracker_{normalize_mac(self._mac).lower()}"
         self._attr_name = self._name
+        self._attr_mac_address = _format_mac_address(self._mac)
+        self._attr_ip_address = None if self._ip == "Unknown" else self._ip
+
+    @property
+    def unique_id(self) -> str:
+        """Return unique ID of the entity."""
+        return self._attr_unique_id
 
     @property
     def source_type(self) -> SourceType:
@@ -226,7 +245,10 @@ class SnmpDeviceTracker(TrackerEntity):
                     self._state = "not_home"
                 else:
                     self._state = "home"
-                self._ip = dev.get("ip", self._ip)
+                new_ip = dev.get("ip")
+                if new_ip:
+                    self._ip = str(new_ip)
+                self._attr_ip_address = None if self._ip == "Unknown" else self._ip
                 
                 # Only update switch/port if they are active, preserving last known parent on offline
                 new_switch = dev.get("switch_name", "Unknown")

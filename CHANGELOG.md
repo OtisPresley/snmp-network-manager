@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] - 2026-12-22
+
+### 🐛 Fixed
+- 📡 **Device Tracker `home` / `not_home` State Reporting (`device_tracker.py`)**: Subclassed `ScannerEntity` instead of `TrackerEntity` so `is_connected` drives `home` / `not_home` states instead of reporting `unknown`, preserved existing `{entry_id}_tracker_{mac}` unique IDs, enabled state by default, `device_info`, and `extra_state_attributes`, exposed `mac_address` and `ip_address`, and seeded initial tracker state from the cached snapshot.
+
 ## [0.1.7] - 2026-12-13
 
 ### ✨ Added
