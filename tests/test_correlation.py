@@ -64,6 +64,7 @@ ha_components_http.StaticPathConfig = MagicMock
 ha_components_dt = types.ModuleType("homeassistant.components.device_tracker")
 ha_components_dt.SourceType = MagicMock()
 ha_components_dt.TrackerEntity = object
+ha_components_dt.ScannerEntity = object
 
 ha_config_entries = types.ModuleType("homeassistant.config_entries")
 ha_config_entries.ConfigEntry = MagicMock
