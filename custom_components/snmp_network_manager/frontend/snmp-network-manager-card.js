@@ -3695,7 +3695,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
           specificKind = 'ap';
           const clientCount = new Set(
             this._edges
-              .filter(e => e.dst === id && this._nodes[e.src]?.kind === 'endpoint')
+              .filter(e => {
+                if (e.dst !== id || e.attrs?.is_historical) return false;
+                const srcNode = this._nodes[e.src];
+                return srcNode?.kind === 'endpoint' && (srcNode.attrs?.state || 'down') === 'up';
+              })
               .map(e => this._resolveMapNodeId(e.src))
           ).size;
           clientCountStr = ` (${clientCount})`;
