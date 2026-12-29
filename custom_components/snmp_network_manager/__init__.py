@@ -360,9 +360,6 @@ async def websocket_link_device(
                     if is_solely_owned and not remaining_entities:
                         _LOGGER.info("Removing solely owned empty device %s (%s)", old_device.name, old_device.id)
                         dev_reg.async_remove_device(old_device.id)
-                    elif engine.entry_id in dev_entries:
-                        _LOGGER.info("Detaching config entry %s from shared device %s (%s)", engine.entry_id, old_device.name, old_device.id)
-                        dev_reg.async_update_device(old_device.id, remove_config_entry_id=engine.entry_id)
         else:
             # Unmerging: Move our own entities off the device if linked
             target_device = None
@@ -385,14 +382,6 @@ async def websocket_link_device(
                 ]
                 for entity in snmp_entities:
                     ent_reg.async_update_entity(entity.entity_id, device_id=None)
-                
-                # Check if there are other SNMP entities for this device before removing config entry id
-                remaining_snmp_entities = [
-                    e for e in er.async_entries_for_device(ent_reg, target_device.id, include_disabled_entities=True)
-                    if e.platform == DOMAIN
-                ]
-                if not remaining_snmp_entities and engine.entry_id in get_device_config_entry_ids(target_device):
-                    dev_reg.async_update_device(target_device.id, remove_config_entry_id=engine.entry_id)
     except Exception as err:
         _LOGGER.error("Failed to update registry during manual linkage change: %s", err)
         

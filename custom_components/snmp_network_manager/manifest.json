@@ -4,6 +4,10 @@
   "after_dependencies": [
     "snmp_switch_manager"
   ],
+  "categories": [
+    "computers_network.monitoring",
+    "computers_network.routers_network"
+  ],
   "codeowners": [
     "@OtisPresley"
   ],

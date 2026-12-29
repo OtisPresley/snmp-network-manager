@@ -294,6 +294,15 @@ class SnmpNetworkManagerCard extends HTMLElement {
     this._fetching = true;
     console.log("[SNMP Network Map] _fetchGraphData() started. isConnected:", this.isConnected);
     try {
+      if (!this._brandsTokenFetched && this._hass?.callWS) {
+        this._brandsTokenFetched = true;
+        try {
+          const brandRes = await this._hass.callWS({ type: "brands/access_token" });
+          this._brandsAccessToken = brandRes?.token || "";
+        } catch (_err) {
+          this._brandsAccessToken = "";
+        }
+      }
       const topologyData = await this._hass.callWS({ type: "snmp_network_manager/get_topology" });
       console.log("[SNMP Network Map] WebSocket response received:", topologyData);
       
@@ -2339,6 +2348,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const linkedIntegrations = node.attrs?.linked_integrations || [];
     let linkedIntegrationsHtml = '';
     if (linkedIntegrations.length > 0) {
+      const safeBrandToken = this._brandsAccessToken ? `?token=${encodeURIComponent(this._brandsAccessToken)}` : '';
       linkedIntegrationsHtml = `
         <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center;">
           ${linkedIntegrations.map(integration => {
@@ -2346,7 +2356,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
             const title = integration.title || domain;
             return `
               <div style="display: inline-flex; align-items: center; gap: 6px; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.1); padding: 4px 8px; border-radius: 12px; font-size: 0.8rem; line-height: 1;">
-                <img class="brand-icon-img" src="https://brands.home-assistant.io/_/${encodeURIComponent(domain)}/icon.png" style="width: 16px; height: 16px; object-fit: contain;" />
+                <img class="brand-icon-img" src="/api/brands/integration/${encodeURIComponent(domain)}/icon.png${safeBrandToken}" style="width: 16px; height: 16px; object-fit: contain;" />
                 <span>${escapeHtml(title)}</span>
               </div>
             `;

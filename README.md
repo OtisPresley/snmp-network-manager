@@ -4,9 +4,7 @@
 [![HACS Badge](https://img.shields.io/badge/HACS-Default-41BDF5.svg)](https://hacs.xyz)
 [![HA installs](https://img.shields.io/badge/dynamic/json?url=https://analytics.home-assistant.io/custom_integrations.json&query=$.snmp_network_manager.total&label=Installs&color=41BDF5)](https://analytics.home-assistant.io/custom_integrations.json)
 [![License: MIT](https://img.shields.io/badge/License-MIT-e0b416.svg)](https://github.com/OtisPresley/snmp-network-manager/blob/main/LICENSE)
-[![hassfest](https://img.shields.io/github/actions/workflow/status/OtisPresley/snmp-network-manager/hassfest.yaml?branch=main&label=hassfest)](https://github.com/OtisPresley/snmp-network-manager/actions/workflows/hassfest.yaml)
-[![HACS](https://img.shields.io/github/actions/workflow/status/OtisPresley/snmp-network-manager/hacs.yaml?branch=main&label=HACS)](https://github.com/OtisPresley/snmp-network-manager/actions/workflows/hacs.yaml)
-[![CI](https://img.shields.io/github/actions/workflow/status/OtisPresley/snmp-network-manager/ci.yaml?branch=main&event=push)](https://github.com/OtisPresley/snmp-network-manager/actions/workflows/ci.yaml)
+[![CI / HACS / hassfest](https://img.shields.io/github/actions/workflow/status/OtisPresley/snmp-network-manager/ci.yaml?branch=main&label=CI%20%2F%20HACS%20%2F%20hassfest)](https://github.com/OtisPresley/snmp-network-manager/actions/workflows/ci.yaml)
 
 SNMP Network Manager discovers, correlates, and visualizes your physical and wireless network topology in **Home Assistant**. By seamlessly integrating with **[SNMP Switch Manager](https://github.com/OtisPresley/snmp-switch-manager)** and interrogating Bridge-MIB, Q-BRIDGE-MIB (FDB), ARP tables, and LLDP neighbors, it constructs a real-time, interactive hierarchical network map complete with port links, device status, and automatic Home Assistant registry binding.
 
@@ -23,7 +21,7 @@ SNMP Network Manager discovers, correlates, and visualizes your physical and wir
 - [🗺️ Interactive Map & Endpoint Correlation](#️-interactive-map--endpoint-correlation)
 - [🏷️ WebSocket API & Services](#️-websocket-api--services)
 - [🔧 Troubleshooting & Support](#-troubleshooting--support)
-- [🛣️ Roadmap & Changelog](#️-roadmap--changelog)
+- [💬 Community & Project Links](#-community--project-links)
 
 ---
 
@@ -78,14 +76,15 @@ SNMP Network Manager discovers, correlates, and visualizes your physical and wir
 
 ## 📘 Documentation
 
-Comprehensive, step-by-step guides are hosted in the **[GitHub Wiki](https://github.com/OtisPresley/snmp-switch-manager/wiki/Network-Manager-Home)**:
+Comprehensive, step-by-step guides are hosted in the **[GitHub Wiki](https://github.com/OtisPresley/snmp-network-manager/wiki)**:
 
-- 🏠 **[Network Manager Overview](https://github.com/OtisPresley/snmp-switch-manager/wiki/Network-Manager-Home)** – Architecture overview, SNMP Switch Manager synergy, and capabilities.
-- 📦 **[Installation & Prerequisites](https://github.com/OtisPresley/snmp-switch-manager/wiki/Network-Manager-Installation)** – Setup requirements and HACS installation.
-- ⚙️ **[Integration Configuration](https://github.com/OtisPresley/snmp-switch-manager/wiki/Network-Manager-Configuration)** – Walkthrough of exclusion options, retention periods, and polling intervals.
-- 🗺️ **[Lovelace Map Card Configuration](https://github.com/OtisPresley/snmp-switch-manager/wiki/Network-Manager-Card)** – Card layout options, themes, pan/zoom controls, and node customization.
-- 🔗 **[Device Correlation & Manual Linkage](https://github.com/OtisPresley/snmp-switch-manager/wiki/Network-Manager-Correlation)** – Understanding composite device grouping and manual MAC-to-device mapping.
-- 🛠️ **[Troubleshooting & FAQ](https://github.com/OtisPresley/snmp-switch-manager/wiki/Network-Manager-Troubleshooting)** – Resolving missing edges, reverse DNS caching, and orphan node cleanup.
+- 🏠 **[Network Manager Overview](https://github.com/OtisPresley/snmp-network-manager/wiki/Home)** – Architecture overview, SNMP Switch Manager synergy, and capabilities.
+- 📦 **[Installation & Prerequisites](https://github.com/OtisPresley/snmp-network-manager/wiki/Installation)** – Setup requirements and HACS installation.
+- ⚙️ **[Integration Configuration](https://github.com/OtisPresley/snmp-network-manager/wiki/Integration-Configuration)** – Walkthrough of exclusion options, retention periods, and polling intervals.
+- 🗺️ **[Lovelace Map Card Configuration](https://github.com/OtisPresley/snmp-network-manager/wiki/Lovelace-Card)** – Card layout options, themes, pan/zoom controls, and node customization.
+- 🔗 **[Device Correlation & Manual Linkage](https://github.com/OtisPresley/snmp-network-manager/wiki/Device-Correlation)** – Understanding composite device grouping and manual MAC-to-device mapping.
+- 🛠️ **[Troubleshooting](https://github.com/OtisPresley/snmp-network-manager/wiki/Troubleshooting)** – Resolving missing edges, reverse DNS caching, and orphan node cleanup.
+- ❓ **[FAQ](https://github.com/OtisPresley/snmp-network-manager/wiki/FAQ)** – Common questions about correlation, states, and configuration.
 
 ---
 

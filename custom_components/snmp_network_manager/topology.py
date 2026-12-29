@@ -1280,10 +1280,7 @@ class TopologyEngine:
                             known_macs.add(parsed_conn_mac)
         
         # Fallback MAC-to-IP from host's ARP table /proc/net/arp
-        if self.hass:
-            mac_to_ip = await self.hass.async_add_executor_job(read_local_arp)
-        else:
-            mac_to_ip = read_local_arp()
+        mac_to_ip = await self.hass.async_add_executor_job(read_local_arp) if self.hass else {}
         mac_to_name = {}
         active_macs = set()
         
@@ -2994,11 +2991,10 @@ class TopologyEngine:
                                     )
                                     dev_reg.async_remove_device(old_device.id)
                                 else:
-                                    _LOGGER.info(
-                                        "Detaching config entry %s from shared device %s (%s) for MAC %s",
-                                        self.entry_id, old_device.name, old_device.id, mac
+                                    _LOGGER.debug(
+                                        "Leaving device %s (%s) for MAC %s untouched (owned by another integration or has other entities)",
+                                        old_device.name, old_device.id, mac
                                     )
-                                    dev_reg.async_update_device(old_device.id, remove_config_entry_id=self.entry_id)
                             
                 if not matching_device and not is_explicitly_unlinked and name:
                     # Match by normalized name (never cross-bind to an HA device with a different MAC)
@@ -3517,8 +3513,10 @@ class TopologyEngine:
                             _LOGGER.info("Registry cleanup: Device %s is solely owned by %s. Removing device...", dev.name, DOMAIN)
                             device_registry.async_remove_device(dev.id)
                         else:
-                            _LOGGER.info("Registry cleanup: Device %s is shared with other integrations. Detaching config entry %s...", dev.name, self.entry_id)
-                            device_registry.async_update_device(dev.id, remove_config_entry_id=self.entry_id)
+                            _LOGGER.debug(
+                                "Registry cleanup: Removed %s entities for device %s; preserving foreign-owned device entry",
+                                DOMAIN, dev.name,
+                            )
                             
             # Dispatch new device signal to ensure any newly added endpoints in merged_nodes are added as device trackers
             from homeassistant.helpers.dispatcher import async_dispatcher_send
