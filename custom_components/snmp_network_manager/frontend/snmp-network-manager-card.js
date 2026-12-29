@@ -319,6 +319,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
           newNodes[nodeId] = {
             kind: node.kind,
             attrs: {
+              ...attrs,
               mac: attrs.mac || '',
               ip: attrs.ip || 'Unknown',
               name: attrs.name || nodeId.split(':').pop(),
@@ -1123,7 +1124,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
     if (!this._domCache) return;
     
     this._edges.forEach(edge => {
-      const src = this._nodes[edge.src]; const dst = this._nodes[edge.dst];
+      const src = this._nodes[this._resolveMapNodeId(edge.src)];
+      const dst = this._nodes[this._resolveMapNodeId(edge.dst)];
       if (!src || !dst) return;
       
       const edgeKey = `edge-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
@@ -1143,6 +1145,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
         hoverLine.setAttribute('y1', src.y);
         hoverLine.setAttribute('x2', dst.x);
         hoverLine.setAttribute('y2', dst.y);
+      }
+      const badgeKey = `edge-badge-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
+      const badge = this._domCache.edgeBadges?.[badgeKey];
+      if (badge) {
+        badge.setAttribute('transform', `translate(${(src.x + dst.x) / 2},${(src.y + dst.y) / 2})`);
       }
     });
 
@@ -1332,6 +1339,28 @@ class SnmpNetworkManagerCard extends HTMLElement {
           .edge.speed-10g { stroke: #d500f9 !important; stroke-width: 3.5px !important; stroke-opacity: 0.8 !important; }
           .edge.speed-1g { stroke: var(--primary-color, #00e5ff) !important; stroke-width: 2px !important; stroke-opacity: 0.6 !important; }
           .edge.speed-100m { stroke: #ffab00 !important; stroke-width: 1.2px !important; stroke-opacity: 0.8 !important; stroke-dasharray: 4,3 !important; }
+          .edge.port-error-warn { stroke: #ff5252 !important; stroke-width: 2.5px !important; stroke-opacity: 0.9 !important; filter: drop-shadow(0 0 3px rgba(255, 82, 82, 0.7)); }
+          .edge.port-error-active { stroke: #ff1744 !important; stroke-width: 3.5px !important; stroke-opacity: 1 !important; stroke-dasharray: 6,3 !important; animation: flow 0.8s linear infinite !important; filter: drop-shadow(0 0 5px #ff1744); }
+          .edge.dimmed, .node.dimmed, .edge-badge.dimmed { opacity: 0.14 !important; }
+          .edge-badge { cursor: pointer; }
+          .edge-badge circle { stroke: #ffffff; stroke-width: 1.2px; }
+          .edge-badge.warn circle { fill: #ff5252; }
+          .edge-badge.active circle { fill: #ff1744; filter: drop-shadow(0 0 5px #ff1744); }
+          .edge-badge text { fill: #ffffff; font-size: 9px; font-weight: 800; text-anchor: middle; dominant-baseline: central; pointer-events: none; text-shadow: none; }
+          .switch-err-dot circle { stroke: #ffffff; stroke-width: 1px; }
+          .switch-err-dot.warn circle { fill: #ff5252; }
+          .switch-err-dot.active circle { fill: #ff1744; filter: drop-shadow(0 0 4px #ff1744); }
+          .switch-err-dot text { fill: #ffffff; font-size: 8px; font-weight: 800; text-anchor: middle; dominant-baseline: central; pointer-events: none; text-shadow: none; }
+          .summary-item.clickable { cursor: pointer; padding: 2px 8px; border-radius: 12px; border: 1px solid rgba(255, 82, 82, 0.45); background: rgba(255, 82, 82, 0.1); transition: all 0.2s; }
+          .summary-item.clickable:hover { background: rgba(255, 82, 82, 0.22); }
+          .summary-item.clickable.active-filter { background: rgba(255, 23, 68, 0.3); border-color: #ff5252; box-shadow: 0 0 6px rgba(255, 23, 68, 0.45); }
+          .port-err-panel { display: none; margin: 0 0 8px 0; padding: 8px 12px; border-radius: 8px; border: 1px solid rgba(255, 82, 82, 0.45); background: rgba(255, 23, 68, 0.08); font-size: 0.82rem; color: var(--primary-text-color); }
+          .port-err-panel-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+          .port-err-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 12px; background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 82, 82, 0.45); cursor: pointer; font-size: 0.76rem; }
+          .port-err-chip:hover { background: rgba(255, 82, 82, 0.22); }
+          .port-err-badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 10px; font-size: 0.7rem; font-weight: bold; vertical-align: middle; }
+          .port-err-badge.active { background: rgba(255, 82, 82, 0.2); color: #ff5252; border: 1px solid rgba(255, 82, 82, 0.5); }
+          .port-err-badge.warn { background: rgba(255, 152, 0, 0.18); color: #ffb74d; border: 1px solid rgba(255, 152, 0, 0.45); }
           
           @keyframes flow { to { stroke-dashoffset: -12; } }
           
@@ -1393,6 +1422,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
             <button id="btn-delete" class="layout-control btn-danger" style="display: none;">Delete Layout</button>
           </div>
           <div id="map-summary-bar" class="summary-bar" style="display: none;"></div>
+          <div id="port-errors-panel" class="port-err-panel"></div>
           <div id="map-wrapper" style="${svgStyle} display: ${this._cardView === 'map' ? 'block' : 'none'};">
             <svg viewBox="0 0 ${width} ${height}">
               <defs>
@@ -1403,6 +1433,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
               <rect width="100%" height="100%" fill="url(#grid)" />
               <g id="viewport">
                 <g id="edges"></g>
+                <g id="edge-badges"></g>
                 <g id="nodes"></g>
               </g>
             </svg>
@@ -1514,11 +1545,13 @@ class SnmpNetworkManagerCard extends HTMLElement {
           nodeEl.setAttribute('transform', `translate(${node.x},${node.y})`);
         }
         
-        // Update connected edges in-place
+        // Update connected edges in-place (including consolidated sibling NIC edges)
         this._edges.forEach(edge => {
-          if (edge.src === node.id || edge.dst === node.id) {
-            const src = this._nodes[edge.src];
-            const dst = this._nodes[edge.dst];
+          const mapSrcId = this._resolveMapNodeId(edge.src);
+          const mapDstId = this._resolveMapNodeId(edge.dst);
+          if (mapSrcId === node.id || mapDstId === node.id) {
+            const src = this._nodes[mapSrcId];
+            const dst = this._nodes[mapDstId];
             if (src && dst) {
               const edgeKey = `edge-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
               const hoverKey = `edge-hover-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
@@ -1537,6 +1570,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
                 hoverLine.setAttribute('y1', src.y);
                 hoverLine.setAttribute('x2', dst.x);
                 hoverLine.setAttribute('y2', dst.y);
+              }
+              const badgeKey = `edge-badge-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
+              const badge = this._domCache?.edgeBadges ? this._domCache.edgeBadges[badgeKey] : null;
+              if (badge) {
+                badge.setAttribute('transform', `translate(${(src.x + dst.x) / 2},${(src.y + dst.y) / 2})`);
               }
             }
           }
@@ -1790,7 +1828,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
     if (titleEl) titleEl.textContent = 'Switch Configuration';
     
     const card = document.createElement('snmp-switch-manager-card');
-    const deviceSlug = node.attrs.device_slug || node.attrs.name.toLowerCase().replace(/[-\.]/g, '_');
+    const rawSlug = node.attrs.device_slug || node.attrs.name.toLowerCase().replace(/[-\s\.]/g, '_');
+    const deviceSlug = this._resolveSwitchCardPrefix(node, rawSlug);
     
     let baseConfig = {
       type: "custom:snmp-switch-manager-card",
@@ -1808,13 +1847,14 @@ class SnmpNetworkManagerCard extends HTMLElement {
       hide_virtual_interfaces: false,
       calibration_mode: false,
       device: deviceSlug,
+      anchor_entity: node.attrs.entity_id || null,
       horizontal_port_gap: 10,
       vertical_port_gap: 10
     };
     
-    // Load from config
+    // Load from config (support both area-prefixed slug and legacy unprefixed slug)
     const switchConfigs = this._config?.switch_configs || {};
-    const userOverrides = switchConfigs[deviceSlug] || {};
+    const userOverrides = switchConfigs[deviceSlug] || switchConfigs[rawSlug] || {};
     const config = { ...baseConfig, ...userOverrides, device: deviceSlug };
     
     card.setConfig(config);
@@ -1883,6 +1923,46 @@ class SnmpNetworkManagerCard extends HTMLElement {
     modal.onclick = (e) => { if (e.target === modal) { modal.style.display = 'none'; body.innerHTML = ''; } };
   }
 
+  _resolveSwitchCardPrefix(node, rawSlug) {
+    const states = this._hass?.states || {};
+    const hasSwitchPrefix = (pref) => {
+      if (!pref) return false;
+      const needle = `switch.${pref}_`;
+      return Object.keys(states).some((id) => id.startsWith(needle));
+    };
+
+    if (hasSwitchPrefix(rawSlug)) {
+      return rawSlug;
+    }
+
+    // 1. Derive from correlated entity_id (e.g. sensor.theater_switch_bonuscloset_uptime -> theater_switch_bonuscloset)
+    const entityId = String(node?.attrs?.entity_id || '');
+    if (entityId.includes('.')) {
+      const objId = entityId.split('.', 2)[1];
+      for (const suffix of ['_uptime', '_device_info']) {
+        if (objId.endsWith(suffix) && objId.length > suffix.length) {
+          const derived = objId.slice(0, -suffix.length);
+          if (hasSwitchPrefix(derived)) return derived;
+        }
+      }
+    }
+
+    // 2. Fallback: match area-prefixed switch entities (e.g. switch.<area>_<rawSlug>_<port>)
+    if (rawSlug) {
+      const token = `_${rawSlug}_`;
+      for (const id of Object.keys(states)) {
+        if (!id.startsWith('switch.')) continue;
+        const idx = id.indexOf(token);
+        if (idx > 'switch.'.length) {
+          const candidate = id.slice('switch.'.length, idx + 1 + rawSlug.length);
+          if (hasSwitchPrefix(candidate)) return candidate;
+        }
+      }
+    }
+
+    return rawSlug;
+  }
+
   _getNodeConnection(nodeId) {
     let parentName = 'Unknown';
     let portName = 'Unknown';
@@ -1904,21 +1984,147 @@ class SnmpNetworkManagerCard extends HTMLElement {
     return { parentName, portName, type };
   }
 
-  // Endpoint nodes (NICs) belonging to the same physical device: same linked HA device or same name.
+  _isWifiEndpoint(nodeId, node, conn = null) {
+    const c = conn || this._getNodeConnection(nodeId);
+    if (c?.type === 'wifi' || node?.attrs?.is_wireless) return true;
+    const edge = (this._edges || []).find((e) => e.src === nodeId && e.kind === 'fdb');
+    if (edge && edge.dst) {
+      const dstNode = this._nodes?.[edge.dst];
+      if (dstNode?.attrs?.is_ap || String(edge.dst).includes(':ap:')) return true;
+    }
+    return false;
+  }
+
+  // Endpoint nodes (NICs) belonging to the same physical device.
+  // Never merges two separate Wi-Fi endpoints with different IPs, or two devices from
+  // different physical HA integrations (e.g. a Reolink camera and an X-Sense sensor sharing a room name).
   _getSiblingNics(nodeId, node) {
-    if (node.kind === 'device') return [];
+    if (!node || node.kind === 'device') return [];
     const normName = (n) => String(n || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     const isMacLike = (n) => /^[0-9a-f]{12}$/.test(n);
+    const cleanIp = (ip) => {
+      const s = String(ip || '').trim();
+      return s && s.toLowerCase() !== 'unknown' ? s : '';
+    };
+
     const myName = normName(node.attrs?.name);
-    const myDev = node.attrs?.device_id;
+    const myDev = node.attrs?.device_id || null;
+    const myDomain = node.attrs?.device_domain || null;
+    const myIp = cleanIp(node.attrs?.ip);
+    const myConn = this._getNodeConnection(nodeId);
+    const myWifi = this._isWifiEndpoint(nodeId, node, myConn);
     const nameUsable = myName && myName !== 'unknown' && !isMacLike(myName);
+
     return Object.entries(this._nodes || {})
       .filter(([otherId, other]) => {
-        if (otherId === nodeId || other.kind === 'device') return false;
-        if (myDev && other.attrs?.device_id === myDev) return true;
-        return nameUsable && normName(other.attrs?.name) === myName;
+        if (otherId === nodeId || !other || other.kind === 'device') return false;
+        const otherDev = other.attrs?.device_id || null;
+        const otherDomain = other.attrs?.device_domain || null;
+        const otherIp = cleanIp(other.attrs?.ip);
+        const otherConn = this._getNodeConnection(otherId);
+        const otherWifi = this._isWifiEndpoint(otherId, other, otherConn);
+
+        // Rule 1: Never combine two Wi-Fi interfaces that have different known IP addresses
+        if (myWifi && otherWifi && myIp && otherIp && myIp !== otherIp) {
+          return false;
+        }
+
+        // Rule 2: Explicit same linked HA device
+        if (myDev && otherDev && myDev === otherDev) {
+          return true;
+        }
+
+        // Rule 3: Name-based fallback across different device_ids (e.g. wired SNMP tracker + Wi-Fi UniFi tracker)
+        if (!nameUsable || normName(other.attrs?.name) !== myName) {
+          return false;
+        }
+
+        // Never merge two different non-network hardware integration devices that merely share a room name
+        if (myDomain && otherDomain && myDomain !== otherDomain) {
+          return false;
+        }
+        if ((myDomain || otherDomain) && myDev && otherDev && myDev !== otherDev) {
+          // If one or both belong to a physical HA integration (Reolink, TP-Link, X-Sense, etc.)
+          // with distinct device_ids, only allow merge if they share the exact same IP address.
+          if (!myIp || !otherIp || myIp !== otherIp) {
+            return false;
+          }
+        }
+
+        // Across different device_ids, require complementary Wired+WiFi interfaces OR identical known IP
+        const sameIp = Boolean(myIp && otherIp && myIp === otherIp);
+        const complementaryMedia = myWifi !== otherWifi;
+        return complementaryMedia || sameIp;
       })
       .map(([otherId, other]) => ({ id: otherId, node: other }));
+  }
+
+  // Effective overall device state across valid multi-NIC sibling interfaces (up > asleep > away > down).
+  _getEffectiveNodeState(nodeId, node) {
+    const own = node?.attrs?.state || 'down';
+    if (!node || node.kind === 'device') return own;
+    const stateRank = { up: 4, asleep: 3, away: 2, down: 1 };
+    let best = own;
+    if (node.attrs?.overall_state && (stateRank[node.attrs.overall_state] || 0) > (stateRank[best] || 0)) {
+      best = node.attrs.overall_state;
+    }
+    const siblings = this._getSiblingNics(nodeId, node);
+    for (const sib of siblings) {
+      const s = sib.node?.attrs?.state || 'down';
+      if ((stateRank[s] || 0) > (stateRank[best] || 0)) {
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  // Build Map-view-only multi-NIC consolidation mapping (aliasId -> primaryId)
+  // so verified sibling NICs render as 1 Map node with 1 link per interface.
+  // List and Grouped views remain per-interface.
+  _buildMapConsolidation() {
+    const aliasToPrimary = {};
+    const primaryToMembers = {};
+    const visited = new Set();
+    const stateRank = { up: 4, asleep: 3, away: 2, down: 1 };
+
+    const endpointIds = Object.keys(this._nodes || {})
+      .filter(id => this._nodes[id]?.kind === 'endpoint')
+      .sort();
+
+    for (const id of endpointIds) {
+      if (visited.has(id)) continue;
+      const node = this._nodes[id];
+      const siblings = this._getSiblingNics(id, node)
+        .filter(s => !visited.has(s.id));
+      const groupIds = [id, ...siblings.map(s => s.id)];
+      groupIds.forEach(gid => visited.add(gid));
+
+      // Pick deterministic primary: highest state rank, then wired over Wi-Fi, then lexicographical ID
+      groupIds.sort((a, b) => {
+        const na = this._nodes[a];
+        const nb = this._nodes[b];
+        const ra = stateRank[na?.attrs?.state || 'down'] || 0;
+        const rb = stateRank[nb?.attrs?.state || 'down'] || 0;
+        if (rb !== ra) return rb - ra;
+        const wa = this._isWifiEndpoint(a, na, this._getNodeConnection(a)) ? 1 : 0;
+        const wb = this._isWifiEndpoint(b, nb, this._getNodeConnection(b)) ? 1 : 0;
+        if (wa !== wb) return wa - wb;
+        return a.localeCompare(b);
+      });
+
+      const primaryId = groupIds[0];
+      primaryToMembers[primaryId] = groupIds;
+      for (const gid of groupIds) {
+        aliasToPrimary[gid] = primaryId;
+      }
+    }
+
+    this._mapAliasMap = aliasToPrimary;
+    this._mapPrimaryMembers = primaryToMembers;
+  }
+
+  _resolveMapNodeId(id) {
+    return (this._mapAliasMap && this._mapAliasMap[id]) || id;
   }
 
   _openDeviceDetailsCard(node, id) {
@@ -1940,7 +2146,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     const name = node.attrs?.name || nodeId.split(':').pop() || 'Unknown';
     const mac = node.attrs?.mac || 'Unknown';
     const ip = node.attrs?.ip || 'Unknown';
-    const state = node.attrs?.state || 'down';
+    const state = this._getEffectiveNodeState(nodeId, node);
     const kind = node.kind === 'device' ? (node.attrs?.is_ap ? 'Access Point' : 'Network Infrastructure') : 'Client Endpoint';
     const deviceId = node.attrs?.device_id;
     
@@ -2131,7 +2337,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
             const title = integration.title || domain;
             return `
               <div style="display: inline-flex; align-items: center; gap: 6px; background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.1); padding: 4px 8px; border-radius: 12px; font-size: 0.8rem; line-height: 1;">
-                <img src="https://brands.home-assistant.io/_/${encodeURIComponent(domain)}/icon.png" style="width: 16px; height: 16px; object-fit: contain;" onerror="this.style.display='none';" />
+                <img class="brand-icon-img" src="https://brands.home-assistant.io/_/${encodeURIComponent(domain)}/icon.png" style="width: 16px; height: 16px; object-fit: contain;" />
                 <span>${escapeHtml(title)}</span>
               </div>
             `;
@@ -2309,6 +2515,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
       </div>
     `;
 
+    // Hide broken brand icons without inline event attributes
+    body.querySelectorAll('.brand-icon-img').forEach((img) => {
+      img.addEventListener('error', () => { img.style.display = 'none'; }, { once: true });
+    });
+
     // Exclude button handlers
     const excludeMacBtn = this.shadowRoot.getElementById('btn-exclude-mac');
     if (excludeMacBtn) {
@@ -2431,6 +2642,140 @@ class SnmpNetworkManagerCard extends HTMLElement {
     modal.onclick = (e) => { if (e.target === modal) { modal.style.display = 'none'; body.innerHTML = ''; } };
   }
 
+  _resolveSwitchCardPrefix(node, rawSlug) {
+    const states = this._hass?.states || {};
+    const hasSwitchPrefix = (pref) => {
+      if (!pref) return false;
+      const needle = `switch.${pref}_`;
+      return Object.keys(states).some((id) => id.startsWith(needle));
+    };
+
+    if (hasSwitchPrefix(rawSlug)) {
+      return rawSlug;
+    }
+
+    // 1. Derive from correlated entity_id (e.g. sensor.theater_switch_bonuscloset_uptime -> theater_switch_bonuscloset)
+    const entityId = String(node?.attrs?.entity_id || '');
+    if (entityId.includes('.')) {
+      const objId = entityId.split('.', 2)[1];
+      for (const suffix of ['_uptime', '_device_info']) {
+        if (objId.endsWith(suffix) && objId.length > suffix.length) {
+          const derived = objId.slice(0, -suffix.length);
+          if (hasSwitchPrefix(derived)) return derived;
+        }
+      }
+    }
+
+    // 2. Fallback: match area-prefixed switch entities (e.g. switch.<area>_<rawSlug>_<port>)
+    if (rawSlug) {
+      const token = `_${rawSlug}_`;
+      for (const id of Object.keys(states)) {
+        if (!id.startsWith('switch.')) continue;
+        const idx = id.indexOf(token);
+        if (idx > 'switch.'.length) {
+          const candidate = id.slice('switch.'.length, idx + 1 + rawSlug.length);
+          if (hasSwitchPrefix(candidate)) return candidate;
+        }
+      }
+    }
+
+    return rawSlug;
+  }
+
+  _getPortErrorSummary() {
+    let activeErrorEdgesCount = 0;
+    let warnErrorEdgesCount = 0;
+    (this._edges || []).forEach(e => {
+      if (e.attrs?.active_port_errors) activeErrorEdgesCount++;
+      else if (e.attrs?.has_port_errors) warnErrorEdgesCount++;
+    });
+    let stressedSwitchPortsCount = 0;
+    Object.values(this._nodes || {}).forEach(n => {
+      if (Array.isArray(n.attrs?.stressed_ports)) {
+        stressedSwitchPortsCount += n.attrs.stressed_ports.length;
+      }
+    });
+    const totalBadges = Math.max(activeErrorEdgesCount + warnErrorEdgesCount, stressedSwitchPortsCount);
+    const html = totalBadges > 0
+      ? `<div id="btn-port-errors-filter" class="summary-item clickable ${this._highlightPortErrors ? 'active-filter' : ''}" title="Click to highlight/inspect all ports with SNMP interface errors">
+          <ha-icon icon="mdi:alert-circle" class="summary-icon" style="color: ${activeErrorEdgesCount > 0 ? '#ff1744' : '#ff5252'};"></ha-icon>
+          <span><strong>Port Errors:</strong> ${totalBadges}</span>
+        </div>`
+      : '';
+    return { totalBadges, html };
+  }
+
+  _bindPortErrorsControls(summaryContainer, totalBadges) {
+    const portErrFilterBtn = summaryContainer?.querySelector('#btn-port-errors-filter');
+    if (portErrFilterBtn) {
+      portErrFilterBtn.onclick = () => {
+        this._highlightPortErrors = !this._highlightPortErrors;
+        this._renderGraph();
+      };
+    }
+
+    const errPanel = this.shadowRoot.getElementById('port-errors-panel');
+    if (!errPanel) return;
+    if (this._highlightPortErrors && totalBadges > 0) {
+      const errItems = [];
+      Object.entries(this._nodes || {}).forEach(([nid, n]) => {
+        if (n.kind === 'device' && Array.isArray(n.attrs?.stressed_ports)) {
+          const swName = n.attrs?.name || nid;
+          n.attrs.stressed_ports.forEach(sp => {
+            const tot = Number(sp.in_errors || 0) + Number(sp.out_errors || 0);
+            const d = Number(sp.error_delta || 0);
+            errItems.push({
+              nid,
+              swName,
+              port: sp.port || `Port ${sp.if_index}`,
+              tot,
+              delta: d,
+              active: Boolean(sp.active),
+            });
+          });
+        }
+      });
+      errPanel.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <strong>⚠ Ports with SNMP Interface Errors (${errItems.length}) — click a chip to open switch</strong>
+          <button id="btn-clear-err-filter" style="background:rgba(255,255,255,0.1);color:var(--primary-text-color);border:1px solid var(--divider-color);border-radius:4px;padding:2px 8px;cursor:pointer;font-size:0.75rem;">Clear Highlight</button>
+        </div>
+        <div class="port-err-panel-list">
+          ${errItems.map(it => `
+            <span class="port-err-chip" data-switch-id="${escapeHtml(it.nid)}" title="RX+TX Errors: ${it.tot}${it.delta > 0 ? ` (+${it.delta} new)` : ''}">
+              <span style="color:${it.active ? '#ff1744' : '#ff5252'};font-weight:bold;">●</span>
+              <strong>${escapeHtml(it.swName)}</strong> ${escapeHtml(it.port)}: ${it.tot.toLocaleString()} err${it.delta > 0 ? ` (+${it.delta})` : ''}
+            </span>
+          `).join('')}
+        </div>
+      `;
+      errPanel.style.display = 'block';
+      const clrBtn = errPanel.querySelector('#btn-clear-err-filter');
+      if (clrBtn) {
+        clrBtn.onclick = () => {
+          this._highlightPortErrors = false;
+          this._renderGraph();
+        };
+      }
+      errPanel.querySelectorAll('.port-err-chip').forEach(chip => {
+        chip.onclick = () => {
+          const sid = chip.getAttribute('data-switch-id');
+          const swNode = this._nodes[sid];
+          if (swNode) {
+            if (swNode.attrs?.integration === 'snmp_switch_manager' && !swNode.attrs?.is_ap) {
+              this._openSwitchCard(swNode, sid);
+            } else {
+              this._openDeviceDetailsCard(swNode, sid);
+            }
+          }
+        };
+      });
+    } else {
+      errPanel.style.display = 'none';
+      errPanel.innerHTML = '';
+    }
+  }
+
   _renderGraph() {
     console.log("[SNMP Network Map] _renderGraph() called. this._nodes:", this._nodes, "view:", this._cardView);
     if (!this._nodes) {
@@ -2474,13 +2819,15 @@ class SnmpNetworkManagerCard extends HTMLElement {
         let offlineCount = 0;
         let asleepCount = 0;
         let awayCount = 0;
-        Object.values(this._nodes).forEach(n => {
-          const state = n.attrs?.state || 'up';
+        Object.entries(this._nodes).forEach(([nid, n]) => {
+          const state = this._getEffectiveNodeState(nid, n) || 'up';
           if (state === 'up') onlineCount++;
           else if (state === 'down') offlineCount++;
           else if (state === 'asleep') asleepCount++;
           else if (state === 'away') awayCount++;
         });
+
+        const { totalBadges: portErrTotalBadges, html: portErrSummaryHtml } = this._getPortErrorSummary();
 
         mapSummaryBar.innerHTML = `
           <div class="summary-item">
@@ -2516,8 +2863,10 @@ class SnmpNetworkManagerCard extends HTMLElement {
             <ha-icon icon="mdi:home-export-outline" class="summary-icon" style="color: ${awayColor};"></ha-icon>
             <span><strong>Away:</strong> ${awayCount}</span>
           </div>
+          ${portErrSummaryHtml}
         `;
         mapSummaryBar.style.display = 'flex';
+        this._bindPortErrorsControls(mapSummaryBar, portErrTotalBadges);
       } else {
         mapSummaryBar.style.display = 'none';
       }
@@ -2570,12 +2919,16 @@ class SnmpNetworkManagerCard extends HTMLElement {
           const mac = node.attrs?.mac || node.attrs?.sysPhysAddr || '';
           const ip = node.attrs?.ip || node.attrs?.host || 'Unknown';
           const name = node.attrs?.name || mac || id;
-          const isDown = node.attrs?.state === 'down';
-          const isAsleep = node.attrs?.state === 'asleep';
-          const isAway = node.attrs?.state === 'away';
+          const ownState = node.attrs?.state || 'down';
+          const effectiveState = this._getEffectiveNodeState(id, node);
+          const isDown = effectiveState === 'down';
+          const isAsleep = effectiveState === 'asleep';
+          const isAway = effectiveState === 'away';
+          const viaOtherInterface = ownState === 'down' && effectiveState === 'up';
           
           let parentName = 'Unknown';
           let portName = 'Unknown';
+          let edgeErrors = null;
           
           this._edges.forEach(edge => {
             if (edge.src === edge.dst) return; // Skip self-loops
@@ -2583,10 +2936,12 @@ class SnmpNetworkManagerCard extends HTMLElement {
               const parent = this._nodes[edge.src];
               if (parent) parentName = parent.attrs?.name || 'Unknown';
               portName = edge.attrs?.local_port || edge.attrs?.port_name || edge.attrs?.bridge_port || 'Unknown';
+              if (edge.attrs?.has_port_errors || edge.attrs?.active_port_errors) edgeErrors = edge.attrs;
             } else if (edge.src === id && edge.kind === 'fdb') {
               const parent = this._nodes[edge.dst];
               if (parent) parentName = parent.attrs?.name || 'Unknown';
               portName = edge.attrs?.bridge_port || 'Unknown';
+              if (edge.attrs?.has_port_errors || edge.attrs?.active_port_errors) edgeErrors = edge.attrs;
             }
           });
           
@@ -2600,9 +2955,11 @@ class SnmpNetworkManagerCard extends HTMLElement {
             icon,
             parentName,
             portName,
+            edgeErrors,
             isDown,
             isAsleep,
-            isAway
+            isAway,
+            viaOtherInterface
           };
         });
 
@@ -2654,6 +3011,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
             else if (item.isAway) awayCount++;
             else onlineCount++;
           });
+
+          const { totalBadges: listPortErrTotal, html: listPortErrHtml } = this._getPortErrorSummary();
 
           listEl.innerHTML = `
           <style>
@@ -2711,6 +3070,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
               <ha-icon icon="mdi:home-export-outline" class="summary-icon" style="color: ${awayColor};"></ha-icon>
               <span><strong>Away:</strong> ${awayCount}</span>
             </div>
+            ${listPortErrHtml}
           </div>
           
           <div class="search-bar">
@@ -2734,6 +3094,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
                 const unlinkedHtml = (showUnlinked && isUnlinked)
                   ? `<ha-icon icon="mdi:link-off" title="Unlinked from Home Assistant Device" style="--mdc-icon-size: 14px; color: var(--error-color, #ff5252); margin-left: 4px; opacity: 0.8; vertical-align: middle;"></ha-icon>`
                   : '';
+                const errBadgeHtml = item.edgeErrors
+                  ? `<span class="port-err-badge ${item.edgeErrors.active_port_errors ? 'active' : 'warn'}" title="RX/TX Errors: ${Number(item.edgeErrors.in_errors || 0)}/${Number(item.edgeErrors.out_errors || 0)} | Discards: ${Number(item.edgeErrors.in_discards || 0)}/${Number(item.edgeErrors.out_discards || 0)}">⚠ ${item.edgeErrors.active_port_errors ? `+${Number(item.edgeErrors.error_delta || item.edgeErrors.discard_delta || 0)} err` : `${Number(item.edgeErrors.port_errors_total || 0)} err`}</span>`
+                  : '';
                 return `
                   <tr class="device-row" data-id="${escapeHtml(item.id)}">
                     <td class="device-name">
@@ -2743,9 +3106,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
                     <td>${escapeHtml(item.type)}</td>
                     <td><code>${escapeHtml(item.mac)}</code></td>
                     <td>${escapeHtml(item.ip)}</td>
-                    <td>${escapeHtml(item.parentName)} - ${escapeHtml(item.portName)}</td>
+                    <td>${escapeHtml(item.parentName)} - ${escapeHtml(item.portName)}${errBadgeHtml}</td>
                     <td>
-                      <span class="state-badge ${item.isDown ? 'offline' : (item.isAsleep ? 'asleep' : (item.isAway ? 'away' : 'online'))}">
+                      <span class="state-badge ${item.isDown ? 'offline' : (item.isAsleep ? 'asleep' : (item.isAway ? 'away' : 'online'))}"${item.viaOtherInterface ? ' title="This interface is inactive, but the device is online via another interface"' : ''}>
                         ${item.isDown ? 'Offline' : (item.isAsleep ? 'Asleep' : (item.isAway ? 'Away' : 'Online'))}
                       </span>
                     </td>
@@ -2757,6 +3120,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         `;
         
         const searchInput = listEl.querySelector('#list-search');
+        this._bindPortErrorsControls(listEl, listPortErrTotal);
         if (searchInput) {
           searchInput.oninput = (e) => {
             this._searchQuery = e.target.value;
@@ -2851,7 +3215,8 @@ class SnmpNetworkManagerCard extends HTMLElement {
                 existing.push({
                   id: childId,
                   node: childNode,
-                  port: port
+                  port: port,
+                  edgeAttrs: edge.attrs || {}
                 });
               }
             }
@@ -2954,13 +3319,15 @@ class SnmpNetworkManagerCard extends HTMLElement {
         allDisplayedIds.forEach(nid => {
           const node = this._nodes[nid];
           if (node) {
-            const state = node.attrs?.state || 'up';
+            const state = this._getEffectiveNodeState(nid, node) || 'up';
             if (state === 'up') onlineCount++;
             else if (state === 'down') offlineCount++;
             else if (state === 'asleep') asleepCount++;
             else if (state === 'away') awayCount++;
           }
         });
+
+        const { totalBadges: groupedPortErrTotal, html: groupedPortErrHtml } = this._getPortErrorSummary();
 
         groupedEl.innerHTML = `
           <style>
@@ -3016,6 +3383,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
               <ha-icon icon="mdi:home-export-outline" class="summary-icon" style="color: ${awayColor};"></ha-icon>
               <span><strong>Away:</strong> ${awayCount}</span>
             </div>
+            ${groupedPortErrHtml}
           </div>
 
           <div class="search-bar">
@@ -3054,7 +3422,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
                       const name = (rawName.includes('-') || rawName.includes('_') || rawName === rawName.toLowerCase()) && !/^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$/.test(rawName) && !/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(rawName)
                         ? rawName.replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()).replace(/([A-Za-z])'S\b/g, "$1's")
                         : rawName;
-                      const state = item.node.attrs?.state || 'down';
+                      const state = this._getEffectiveNodeState(item.id, item.node);
                       const childIcon = item.node.attrs?.is_ap ? 'mdi:access-point' : 'mdi:lan-connect';
                       
                       let iconColor = '#00e676';
@@ -3066,10 +3434,14 @@ class SnmpNetworkManagerCard extends HTMLElement {
                       const unlinkedHtml = (showUnlinked && isUnlinked)
                         ? `<ha-icon icon="mdi:link-off" title="Unlinked from Home Assistant Device" style="--mdc-icon-size: 13px; color: var(--error-color, #ff5252); margin-left: 4px; opacity: 0.8; vertical-align: middle;"></ha-icon>`
                         : '';
+                      const ea = item.edgeAttrs || {};
+                      const portErrHtml = (ea.has_port_errors || ea.active_port_errors)
+                        ? `<span class="port-err-badge ${ea.active_port_errors ? 'active' : 'warn'}" title="RX/TX Errors: ${Number(ea.in_errors || 0)}/${Number(ea.out_errors || 0)} | Discards: ${Number(ea.in_discards || 0)}/${Number(ea.out_discards || 0)}">⚠ ${ea.active_port_errors ? `+${Number(ea.error_delta || ea.discard_delta || 0)} err` : `${Number(ea.port_errors_total || 0)} err`}</span>`
+                        : '';
                       return `
                         <div class="port-card" data-id="${escapeHtml(item.id)}">
                           <div class="port-info">
-                            <span class="port-num">${escapeHtml(item.port)}</span>
+                            <span class="port-num">${escapeHtml(item.port)}${portErrHtml}</span>
                             <span class="dev-name">${escapeHtml(name)}${unlinkedHtml}</span>
                             <span class="dev-ip">${escapeHtml(ip)}</span>
                           </div>
@@ -3086,6 +3458,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
         `;
  
         const searchInput = groupedEl.querySelector('#grouped-search');
+        this._bindPortErrorsControls(groupedEl, groupedPortErrTotal);
         if (searchInput) {
           searchInput.oninput = (e) => {
             this._searchQuery = e.target.value;
@@ -3112,9 +3485,9 @@ class SnmpNetworkManagerCard extends HTMLElement {
                 const name = (node.attrs?.name || '').toLowerCase();
                 const isAP = node.attrs?.is_ap || name.startsWith('ap ') || name.startsWith('ap-') || name === 'ap' || id.includes(':ap:');
                 if (node.attrs?.integration === 'snmp_switch_manager' && !isAP) {
-                  this._openSwitchCard(node);
+                  this._openSwitchCard(node, id);
                 } else {
-                  this._openDeviceDetailsCard(node);
+                  this._openDeviceDetailsCard(node, id);
                 }
               }
             };
@@ -3146,11 +3519,35 @@ class SnmpNetworkManagerCard extends HTMLElement {
       return;
     }
 
-    const edgesG = this.shadowRoot.getElementById('edges'); const nodesG = this.shadowRoot.getElementById('nodes');
+    const edgesG = this.shadowRoot.getElementById('edges');
+    const edgeBadgesG = this.shadowRoot.getElementById('edge-badges');
+    const nodesG = this.shadowRoot.getElementById('nodes');
     if (!edgesG || !nodesG) return;
 
+    this._buildMapConsolidation();
+
+    const highlightErr = Boolean(this._highlightPortErrors);
+    const errorNodeIds = new Set();
+    if (highlightErr) {
+      this._edges.forEach(e => {
+        if (e.attrs?.has_port_errors || e.attrs?.active_port_errors) {
+          errorNodeIds.add(this._resolveMapNodeId(e.src));
+          errorNodeIds.add(this._resolveMapNodeId(e.dst));
+        }
+      });
+      Object.entries(this._nodes).forEach(([nid, n]) => {
+        if (Array.isArray(n.attrs?.stressed_ports) && n.attrs.stressed_ports.length > 0) {
+          errorNodeIds.add(this._resolveMapNodeId(nid));
+        }
+      });
+    }
+
+    const edgeBadgeParts = [];
     edgesG.innerHTML = this._edges.map(edge => {
-      const src = this._nodes[edge.src]; const dst = this._nodes[edge.dst];
+      const mapSrcId = this._resolveMapNodeId(edge.src);
+      const mapDstId = this._resolveMapNodeId(edge.dst);
+      if (mapSrcId === mapDstId) return '';
+      const src = this._nodes[mapSrcId]; const dst = this._nodes[mapDstId];
       if (!src || !dst) return '';
       
       const portInfo = edge.attrs?.bridge_port ? `Port ${edge.attrs.bridge_port}` : 'Link';
@@ -3172,30 +3569,96 @@ class SnmpNetworkManagerCard extends HTMLElement {
         }
       }
       
-      const title = `${srcName} -> ${dstName} (${portInfo}${speedStr})`;
+      const hasPortErrors = Boolean(edge.attrs?.has_port_errors);
+      const activePortErrors = Boolean(edge.attrs?.active_port_errors);
+      let errorClass = '';
+      let errorStr = '';
+      if (activePortErrors || hasPortErrors) {
+        errorClass = activePortErrors ? ' port-error-active' : ' port-error-warn';
+        const inE = Number(edge.attrs?.in_errors || 0);
+        const outE = Number(edge.attrs?.out_errors || 0);
+        const errDelta = Number(edge.attrs?.error_delta || 0);
+        const inD = Number(edge.attrs?.in_discards || 0);
+        const outD = Number(edge.attrs?.out_discards || 0);
+        const deltaStr = errDelta > 0 ? ` (+${errDelta} new)` : '';
+        const discStr = (inD + outD) > 0 ? ` | Discards: ${inD}/${outD}` : '';
+        errorStr = ` ⚠ Port Errors: RX ${inE} / TX ${outE}${deltaStr}${discStr}`;
+      }
+      
+      const title = `${srcName} -> ${dstName} (${portInfo}${speedStr})${errorStr}`;
       const edgeId = `edge-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
       const hoverId = `edge-hover-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
+      const dimClass = (highlightErr && !activePortErrors && !hasPortErrors) ? ' dimmed' : '';
+
+      if (activePortErrors || hasPortErrors) {
+        const badgeId = `edge-badge-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
+        const mx = (src.x + dst.x) / 2;
+        const my = (src.y + dst.y) / 2;
+        const switchTarget = this._nodes[edge.dst]?.kind === 'device' ? edge.dst : edge.src;
+        edgeBadgeParts.push(`
+          <g class="edge-badge ${activePortErrors ? 'active' : 'warn'}" id="${escapeHtml(badgeId)}" data-switch-id="${escapeHtml(switchTarget)}" transform="translate(${mx},${my})">
+            <title>${escapeHtml(title)}</title>
+            <circle r="6.5"></circle>
+            <text>!</text>
+          </g>
+        `);
+      }
       
       return `
         <line class="edge-hover" id="${escapeHtml(hoverId)}" x1="${src.x}" y1="${src.y}" x2="${dst.x}" y2="${dst.y}" stroke="rgba(0,0,0,0.01)" stroke-width="15" style="cursor: pointer; pointer-events: stroke;"><title>${escapeHtml(title)}</title></line>
-        <line class="edge ${escapeHtml(edge.kind)}${speedClass}" id="${escapeHtml(edgeId)}" x1="${src.x}" y1="${src.y}" x2="${dst.x}" y2="${dst.y}"><title>${escapeHtml(title)}</title></line>
+        <line class="edge ${escapeHtml(edge.kind)}${speedClass}${errorClass}${dimClass}" id="${escapeHtml(edgeId)}" x1="${src.x}" y1="${src.y}" x2="${dst.x}" y2="${dst.y}"><title>${escapeHtml(title)}</title></line>
       `;
     }).join('');
 
-    const customIcons = this._config.custom_icons || {};
+    if (edgeBadgesG) {
+      edgeBadgesG.innerHTML = edgeBadgeParts.join('');
+      edgeBadgesG.querySelectorAll('.edge-badge').forEach(badgeEl => {
+        badgeEl.onclick = (ev) => {
+          ev.stopPropagation();
+          const sid = badgeEl.getAttribute('data-switch-id');
+          const swNode = this._nodes[sid];
+          if (swNode) {
+            if (swNode.attrs?.integration === 'snmp_switch_manager' && !swNode.attrs?.is_ap) {
+              this._openSwitchCard(swNode, sid);
+            } else {
+              this._openDeviceDetailsCard(swNode, sid);
+            }
+          }
+        };
+      });
+    }
 
-    nodesG.innerHTML = Object.entries(this._nodes).map(([id, node]) => {
+    const customIcons = this._config.custom_icons || {};
+    const mapVisibleNodes = Object.entries(this._nodes).filter(
+      ([id, node]) => node.kind === 'device' || this._resolveMapNodeId(id) === id
+    );
+    const visibleEndpointCount = mapVisibleNodes.filter(([, n]) => n.kind === 'endpoint').length;
+
+    nodesG.innerHTML = mapVisibleNodes.map(([id, node]) => {
       const radius = node.kind === 'device' ? 14 : 6;
       const name = node.attrs?.name || id.split(':').pop();
-      const ip = node.attrs?.ip ? ` (${node.attrs.ip})` : '';
+      const memberIds = (node.kind === 'endpoint' && this._mapPrimaryMembers?.[id]) || [id];
+      const memberIps = [...new Set(
+        memberIds
+          .map(mid => this._nodes[mid]?.attrs?.ip)
+          .filter(ipVal => ipVal && String(ipVal).toLowerCase() !== 'unknown')
+      )];
+      const ip = memberIps.length > 0 ? ` (${memberIps.join(', ')})` : '';
       const entity = node.attrs?.entity_id ? this._hass.states[node.attrs.entity_id] : null;
-      const currentState = node.attrs?.state || 'up';
+      const ownState = node.attrs?.state || 'up';
+      const currentState = this._getEffectiveNodeState(id, node) || 'up';
       const isDown = currentState === 'down';
       const isAsleep = currentState === 'asleep';
       const isAway = currentState === 'away';
       
       const stateClass = isDown ? 'down' : (isAsleep ? 'asleep' : (isAway ? 'away' : ''));
-      const stateSuffix = isDown ? ' (DOWN)' : (isAsleep ? ' (ASLEEP)' : (isAway ? ' (AWAY)' : ''));
+      const stateSuffix = isDown
+        ? ' (DOWN)'
+        : (isAsleep
+          ? ' (ASLEEP)'
+          : (isAway
+            ? ' (AWAY)'
+            : (ownState === 'down' ? ' (ONLINE via another interface)' : '')));
       
       const friendlyName = entity?.attributes?.friendly_name;
       const isMac = /^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$/.test(name);
@@ -3210,7 +3673,16 @@ class SnmpNetworkManagerCard extends HTMLElement {
         displayName = displayName.substring(0, displayName.length - 8);
       }
       
-      const hoverText = `${displayName}${ip}${stateSuffix}`;
+      let switchErrSuffix = '';
+      if (node.kind === 'device' && Array.isArray(node.attrs?.stressed_ports) && node.attrs.stressed_ports.length > 0) {
+        const topPorts = node.attrs.stressed_ports.slice(0, 3).map(sp => {
+          const tot = Number(sp.in_errors || 0) + Number(sp.out_errors || 0);
+          const d = Number(sp.error_delta || 0);
+          return `${sp.port}: ${tot} err${d > 0 ? ` (+${d})` : ''}`;
+        }).join(', ');
+        switchErrSuffix = ` | ⚠ Port Errors: ${topPorts}`;
+      }
+      const hoverText = `${displayName}${ip}${stateSuffix}${switchErrSuffix}`;
       
       let icon = 'mdi:desktop-tower'; let specificKind = node.kind;
       let clientCountStr = '';
@@ -3221,13 +3693,21 @@ class SnmpNetworkManagerCard extends HTMLElement {
         else if ((node.attrs && node.attrs.is_ap) || name.startsWith('AP') || name.toLowerCase().startsWith('ap ') || name.toLowerCase().startsWith('ap-') || name.toLowerCase() === 'ap') {
           icon = 'mdi:access-point';
           specificKind = 'ap';
-          const clientCount = this._edges.filter(e => e.dst === id && this._nodes[e.src]?.kind === 'endpoint').length;
+          const clientCount = new Set(
+            this._edges
+              .filter(e => e.dst === id && this._nodes[e.src]?.kind === 'endpoint')
+              .map(e => this._resolveMapNodeId(e.src))
+          ).size;
           clientCountStr = ` (${clientCount})`;
         }
         else {
           icon = 'mdi:router-network';
           specificKind = 'switch';
-          const wiredCount = this._edges.filter(e => e.dst === id && this._nodes[e.src]?.kind === 'endpoint').length;
+          const wiredCount = new Set(
+            this._edges
+              .filter(e => e.dst === id && this._nodes[e.src]?.kind === 'endpoint')
+              .map(e => this._resolveMapNodeId(e.src))
+          ).size;
           if (wiredCount > 0) clientCountStr = ` (${wiredCount})`;
         }
       } else if (node.kind === 'endpoint') icon = 'mdi:lan-connect';
@@ -3246,17 +3726,24 @@ class SnmpNetworkManagerCard extends HTMLElement {
         } else if (showEndpointLabels === 'never') {
           showText = false;
         } else {
-          const endpointNodesCount = Object.values(this._nodes).filter(n => n.kind === 'endpoint').length;
-          showText = endpointNodesCount <= 40;
+          showText = visibleEndpointCount <= 40;
         }
       }
       const isImage = icon.startsWith('http') || icon.startsWith('/local');
       const unlinkedClass = (showUnlinked && !node.attrs?.device_id) ? 'unlinked' : '';
+      const nodeDimClass = (highlightErr && !errorNodeIds.has(id)) ? 'dimmed' : '';
+      const stressedCount = (node.kind === 'device' && Array.isArray(node.attrs?.stressed_ports)) ? node.attrs.stressed_ports.length : 0;
+      const switchErrDotHtml = stressedCount > 0
+        ? `<g class="switch-err-dot ${node.attrs?.active_port_errors ? 'active' : 'warn'}" transform="translate(${radius - 2},${-(radius - 2)})">
+            <circle r="6"></circle>
+            <text>${stressedCount > 9 ? '!' : stressedCount}</text>
+          </g>`
+        : '';
 
       const nodeKey = `node-${id.replace(/:/g, '_')}`;
       if (node.kind === 'device') {
         return `
-          <g class="node ${specificKind} ${stateClass} ${unlinkedClass}" id="${escapeHtml(nodeKey)}" transform="translate(${node.x},${node.y})" data-id="${escapeHtml(id)}">
+          <g class="node ${specificKind} ${stateClass} ${unlinkedClass} ${nodeDimClass}" id="${escapeHtml(nodeKey)}" transform="translate(${node.x},${node.y})" data-id="${escapeHtml(id)}">
             <title>${escapeHtml(hoverText)}${escapeHtml(clientCountStr)}</title>
             <circle r="${radius}"></circle>
             <foreignObject x="-${radius * 0.8}" y="-${radius * 0.8}" width="${radius * 1.6}" height="${radius * 1.6}">
@@ -3265,12 +3752,13 @@ class SnmpNetworkManagerCard extends HTMLElement {
                 `<ha-icon icon="${escapeHtml(icon)}" style="--mdc-icon-size: ${radius * 1.6}px; display: flex; align-items: center; justify-content: center;"></ha-icon>`
               }
             </foreignObject>
+            ${switchErrDotHtml}
             ${showText ? `<text dx="${radius + 5}" dy="4">${escapeHtml(displayName)}${escapeHtml(clientCountStr)}</text>` : ''}
           </g>
         `;
       } else {
         return `
-          <g class="node endpoint ${stateClass} ${unlinkedClass}" id="${escapeHtml(nodeKey)}" transform="translate(${node.x},${node.y})" data-id="${escapeHtml(id)}">
+          <g class="node endpoint ${stateClass} ${unlinkedClass} ${nodeDimClass}" id="${escapeHtml(nodeKey)}" transform="translate(${node.x},${node.y})" data-id="${escapeHtml(id)}">
             <title>${escapeHtml(hoverText)}</title>
             <circle r="${radius}"></circle>
             ${showText ? `<text dx="${radius + 5}" dy="4">${escapeHtml(displayName)}</text>` : ''}
@@ -3280,7 +3768,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     }).join('');
     
     // Populate DOM element cache
-    this._domCache = { nodes: {}, edges: {} };
+    this._domCache = { nodes: {}, edges: {}, edgeBadges: {} };
     
     Object.keys(this._nodes).forEach(id => {
       const nodeKey = `node-${id.replace(/:/g, '_')}`;
@@ -3294,12 +3782,15 @@ class SnmpNetworkManagerCard extends HTMLElement {
       if (!edge.src || !edge.dst) return;
       const edgeKey = `edge-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
       const hoverKey = `edge-hover-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
+      const badgeKey = `edge-badge-${edge.src.replace(/:/g, '_')}-${edge.dst.replace(/:/g, '_')}`;
       
       const lineEl = this.shadowRoot.getElementById(edgeKey);
       const hoverLineEl = this.shadowRoot.getElementById(hoverKey);
+      const badgeEl = this.shadowRoot.getElementById(badgeKey);
       
       if (lineEl) this._domCache.edges[edgeKey] = lineEl;
       if (hoverLineEl) this._domCache.edges[hoverKey] = hoverLineEl;
+      if (badgeEl) this._domCache.edgeBadges[badgeKey] = badgeEl;
     });
   }
 

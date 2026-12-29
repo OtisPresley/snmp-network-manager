@@ -27,6 +27,10 @@ OID_Q_FDB_PORT = "1.3.6.1.2.1.17.7.1.2.2.1.2"  # dot1qTpFdbPort (Q-BRIDGE-MIB)
 OID_ARP_MAC = "1.3.6.1.2.1.4.22.1.2"  # ipNetToMediaPhysAddress (Index: if.IP, Val: MAC)
 OID_BASE_MAC = "1.3.6.1.2.1.17.1.1.0"  # dot1dBaseBridgeAddress
 OID_SYS_OBJECT_ID = "1.3.6.1.2.1.1.2.0"  # sysObjectID
+OID_IF_IN_DISCARDS = "1.3.6.1.2.1.2.2.1.13"  # ifInDiscards
+OID_IF_IN_ERRORS = "1.3.6.1.2.1.2.2.1.14"  # ifInErrors
+OID_IF_OUT_DISCARDS = "1.3.6.1.2.1.2.2.1.19"  # ifOutDiscards
+OID_IF_OUT_ERRORS = "1.3.6.1.2.1.2.2.1.20"  # ifOutErrors
 
 # Aruba Instant (AI-AP-MIB) Enterprise OIDs
 OID_ARUBA_ENTERPRISE_PREFIX = "1.3.6.1.4.1.14823."
@@ -175,11 +179,18 @@ def is_access_point_name(name) -> bool:
     norm = s.lower()
     return norm.startswith("ap ") or norm == "ap" or s.startswith("AP") or norm.startswith("ap-") or norm.startswith("ap_")
 
-def extract_ip_from_entities(hass: HomeAssistant, entities: list) -> str | None:
+def extract_ip_from_entities(
+    hass: HomeAssistant, entities: list, target_mac: str | None = None
+) -> str | None:
     """Extract primary IP address from entity state attributes if available."""
+    norm_target_mac = normalize_mac(target_mac) if target_mac else ""
     for ent in entities:
         state_val = hass.states.get(ent.entity_id)
         if state_val:
+            if norm_target_mac:
+                ent_mac = state_val.attributes.get("mac") or state_val.attributes.get("mac_address")
+                if ent_mac and normalize_mac(str(ent_mac)) != norm_target_mac:
+                    continue
             ip_attr = state_val.attributes.get("ip") or state_val.attributes.get("ip_address") or state_val.attributes.get("host")
             if ip_attr and str(ip_attr) != "Unknown":
                 return str(ip_attr)
@@ -376,11 +387,49 @@ def get_composite_devices(dev_reg, dev) -> list:
             if d.id != dev.id and getattr(d, "composite_device_id", None) == dev.id:
                 matched.append(d)
 
+    seen_ids = {d.id for d in matched}
+
+    # Include sibling HA devices sharing the same non-network integration identifier (e.g. duplicate
+    # X-Sense/smart-home device entries) or exact MAC connection (e.g. UniFi + LocalThings/SmartThings)
+    ignored_ident_domains = {"snmp_network_manager", "snmp_switch_manager", "hacs"}
+    shared_idents: set[tuple[str, str]] = set()
+    shared_macs: set[str] = set()
+    for m_dev in matched:
+        for ident in getattr(m_dev, "identifiers", ()) or ():
+            if len(ident) >= 2 and ident[0] not in ignored_ident_domains and ident[1] is not None:
+                shared_idents.add((str(ident[0]), str(ident[1])))
+        for c_type, c_val in getattr(m_dev, "connections", ()) or ():
+            if c_type == dr.CONNECTION_NETWORK_MAC and c_val is not None:
+                cm = normalize_mac(c_val)
+                if cm:
+                    shared_macs.add(cm)
+
+    if shared_idents or shared_macs:
+        for d in devices:
+            if d.id in seen_ids:
+                continue
+            hit = False
+            if shared_idents:
+                for ident in getattr(d, "identifiers", ()) or ():
+                    if len(ident) >= 2 and ident[0] not in ignored_ident_domains and ident[1] is not None:
+                        if (str(ident[0]), str(ident[1])) in shared_idents:
+                            hit = True
+                            break
+            if not hit and shared_macs:
+                for c_type, c_val in getattr(d, "connections", ()) or ():
+                    if c_type == dr.CONNECTION_NETWORK_MAC and c_val is not None:
+                        cm = normalize_mac(c_val)
+                        if cm and cm in shared_macs:
+                            hit = True
+                            break
+            if hit:
+                matched.append(d)
+                seen_ids.add(d.id)
+
     # Also include devices that share the exact same normalized name for roaming devices (e.g. UniFi tracker device + mobile_app device)
     dev_n = normalize_name(getattr(dev, "name_by_user", None) or dev.name or "")
     roaming_keywords = ("laptop", "phone", "ipad", "iphone", "macbook", "workstation", "pc", "desktop", "tablet", "computer", "watch")
     if dev_n and any(k in dev_n for k in roaming_keywords):
-        seen_ids = {d.id for d in matched}
         for d in devices:
             if d.id not in seen_ids:
                 d_n = normalize_name(getattr(d, "name_by_user", None) or d.name or "")
@@ -943,6 +992,176 @@ def resolve_lldp_local_port(
     return str(local_port), f"Port {local_port}", None
 
 
+def derive_switch_device_slug(ent_reg, device_id: str | None, fallback_name: str) -> str:
+    """Derive the exact entity prefix used by snmp_switch_manager for a switch device.
+
+    Home Assistant may prepend an area slug to entity IDs (e.g.
+    `switch.theater_switch_bonuscloset_gi1_0_1` and
+    `sensor.theater_switch_bonuscloset_uptime`), which differs from the bare
+    hostname slug (`switch_bonuscloset`). Inspecting the device's registered
+    `snmp_switch_manager` entities yields the exact prefix expected by
+    `snmp-switch-manager-card`.
+    """
+    fallback = str(fallback_name or "").lower().replace("-", "_").replace(" ", "_").replace(".", "_")
+    if not ent_reg or not device_id:
+        return fallback
+    try:
+        entries = er.async_entries_for_device(ent_reg, device_id, include_disabled_entities=True)
+    except Exception:
+        return fallback
+
+    ssm_entries = [e for e in entries if getattr(e, "platform", None) == "snmp_switch_manager"]
+    if not ssm_entries:
+        ssm_entries = list(entries)
+
+    # 1. Most reliable: diagnostic sensors (<prefix>_uptime / <prefix>_device_info)
+    for ent in ssm_entries:
+        eid = str(getattr(ent, "entity_id", "") or "")
+        if not eid.startswith("sensor."):
+            continue
+        obj_id = eid.split(".", 1)[1]
+        for suffix in ("_uptime", "_device_info"):
+            if obj_id.endswith(suffix) and len(obj_id) > len(suffix):
+                return obj_id[: -len(suffix)]
+
+    # 2. Fallback: longest common underscore-delimited prefix across switch.* entities
+    sw_objs = [
+        str(getattr(ent, "entity_id", "")).split(".", 1)[1]
+        for ent in ssm_entries
+        if str(getattr(ent, "entity_id", "")).startswith("switch.")
+    ]
+    if len(sw_objs) >= 2:
+        token_lists = [s.split("_") for s in sw_objs]
+        common: list[str] = []
+        for parts in zip(*token_lists):
+            if len(set(parts)) == 1:
+                common.append(parts[0])
+            else:
+                break
+        if common:
+            prefix_str = "_".join(common)
+            return re.sub(
+                r"_(?:gi|ge|te|fa|fo|tw|hu|eth|igc|igb|em|ix|port|po|vl|vlan)\d+(?:_\d+)*$",
+                "",
+                prefix_str,
+                flags=re.IGNORECASE,
+            ) or prefix_str
+    elif len(sw_objs) == 1:
+        parts = sw_objs[0].split("_")
+        if len(parts) > 1:
+            return "_".join(parts[:-1])
+
+    return fallback
+
+
+def _counter32_delta(cur: int, prev: int | None) -> int:
+    """Compute monotonic 32-bit counter delta (returns 0 on first sample or reset)."""
+    if prev is None:
+        return 0
+    delta = cur - prev
+    if delta < 0:
+        if prev >= (1 << 31):
+            return delta + (1 << 32)
+        return 0
+    return delta
+
+
+def compute_multi_nic_overall_states(merged_nodes: dict, edges: list) -> None:
+    """Compute overall device state across valid multi-NIC sibling endpoints.
+
+    Preserves each NIC's individual state in `attrs["state"]` (so per-interface
+    views still accurately show e.g. Wired=up, Wi-Fi=down) while recording the
+    best overall state (`up > asleep > away > down`) in `attrs["overall_state"]`
+    for multi-NIC devices. Applies the same strict sibling rules as the frontend:
+    never merges two Wi-Fi NICs with different known IPs or distinct physical HA
+    integration devices that merely share a room name.
+    """
+    state_rank = {"up": 4, "asleep": 3, "away": 2, "down": 1}
+
+    wifi_nids: set[str] = set()
+    for edge in edges or []:
+        src = edge.get("src")
+        dst = edge.get("dst")
+        if not src or src not in merged_nodes:
+            continue
+        dst_node = merged_nodes.get(dst) or {}
+        if (
+            edge.get("attrs", {}).get("type") == "wifi"
+            or dst_node.get("attrs", {}).get("is_ap")
+            or (dst and ":ap:" in str(dst))
+        ):
+            wifi_nids.add(src)
+
+    endpoints: list[tuple[str, dict]] = [
+        (nid, node)
+        for nid, node in merged_nodes.items()
+        if node.get("kind") == "endpoint"
+    ]
+
+    def _clean_ip(attrs: dict) -> str:
+        ip_s = str(attrs.get("ip") or "").strip()
+        return ip_s if ip_s and ip_s.lower() != "unknown" else ""
+
+    def _are_siblings(nid_a: str, node_a: dict, nid_b: str, node_b: dict) -> bool:
+        a = node_a.get("attrs", {})
+        b = node_b.get("attrs", {})
+        ip_a, ip_b = _clean_ip(a), _clean_ip(b)
+        wifi_a = nid_a in wifi_nids or bool(a.get("is_wireless"))
+        wifi_b = nid_b in wifi_nids or bool(b.get("is_wireless"))
+
+        # Rule 1: Never combine two Wi-Fi interfaces with different known IPs
+        if wifi_a and wifi_b and ip_a and ip_b and ip_a != ip_b:
+            return False
+
+        dev_a = a.get("device_id") or None
+        dev_b = b.get("device_id") or None
+        if dev_a and dev_b and dev_a == dev_b:
+            return True
+
+        name_a = normalize_name(a.get("name", ""))
+        name_b = normalize_name(b.get("name", ""))
+        if (
+            not name_a
+            or name_a == "unknown"
+            or re.match(r"^[0-9a-f]{12}$", name_a)
+            or name_a != name_b
+        ):
+            return False
+
+        dom_a = a.get("device_domain") or None
+        dom_b = b.get("device_domain") or None
+        if dom_a and dom_b and dom_a != dom_b:
+            return False
+        if (dom_a or dom_b) and dev_a and dev_b and dev_a != dev_b:
+            if not ip_a or not ip_b or ip_a != ip_b:
+                return False
+
+        same_ip = bool(ip_a and ip_b and ip_a == ip_b)
+        complementary = wifi_a != wifi_b
+        return complementary or same_ip
+
+    for nid, node in endpoints:
+        attrs = node.setdefault("attrs", {})
+        own_state = str(attrs.get("state") or "down")
+        best_state = own_state
+        best_rank = state_rank.get(own_state, 0)
+        has_sibling = False
+        for other_nid, other_node in endpoints:
+            if other_nid == nid:
+                continue
+            if _are_siblings(nid, node, other_nid, other_node):
+                has_sibling = True
+                o_state = str(other_node.get("attrs", {}).get("state") or "down")
+                o_rank = state_rank.get(o_state, 0)
+                if o_rank > best_rank:
+                    best_state = o_state
+                    best_rank = o_rank
+        if has_sibling:
+            attrs["overall_state"] = best_state
+        else:
+            attrs.pop("overall_state", None)
+
+
 class TopologyEngine:
     """Manages topology discovery and graph construction."""
 
@@ -954,6 +1173,7 @@ class TopologyEngine:
         self.unsupported_fdb_devices = set()
         self._fdb_empty_counts: dict[str, int] = {}
         self._fdb_skip_counts: dict[str, int] = {}
+        self._prev_port_errors: dict[tuple[str, int], dict[str, int]] = {}
         self.last_api_request_time = 0
 
     async def _async_resolve_dns(self, ip: str, mac_to_name: dict, mac_upper: str) -> str:
@@ -1135,33 +1355,48 @@ class TopologyEngine:
             if is_ap_device:
                 nodes[switch_id]["attrs"]["is_ap"] = True
             
-            # Find HA device for the switch itself (Optional now as we set integration directly)
+            # Find HA device for the switch itself (prefer exact config_entry_id match, then normalized name)
             matching_dev = None
             try:
-                short_name_clean = normalize_name(name)
-                for dev in dev_reg.devices:
-                    if dev.name:
-                        dev_name_clean = normalize_name(dev.name)
-                        if dev_name_clean == short_name_clean or dev_name_clean == short_name_clean.replace("switch", "") or short_name_clean == dev_name_clean.replace("switch", ""):
+                entry_id_val = getattr(entry, "entry_id", None)
+                if entry_id_val:
+                    for dev in dev_reg.devices:
+                        if entry_id_val in get_device_config_entry_ids(dev):
                             matching_dev = dev
-                            nodes[switch_id]["attrs"]["device_id"] = dev.id
-                            
-                            dev_model = str(dev.model or "").lower()
-                            dev_manuf = str(dev.manufacturer or "").lower()
-                            dev_name = str(dev.name or "").lower()
-
-                            # Check if this device registry entry suggests it's an AP
-                            if is_access_point_device(dev):
-                                nodes[switch_id]["attrs"]["is_ap"] = True
-
-                            # Check if this device registry entry suggests it's a gateway
-                            if any(k in dev_manuf or k in dev_model or k in dev_name for k in ["router", "gateway", "firewall"]):
-                                nodes[switch_id]["attrs"]["is_gateway"] = True
-                            
-                            entities = er.async_entries_for_device(ent_reg, dev.id)
-                            if entities:
-                                nodes[switch_id]["attrs"]["entity_id"] = entities[0].entity_id
                             break
+                if not matching_dev:
+                    short_name_clean = normalize_name(name)
+                    for dev in dev_reg.devices:
+                        if dev.name:
+                            dev_name_clean = normalize_name(dev.name)
+                            if dev_name_clean == short_name_clean or dev_name_clean == short_name_clean.replace("switch", "") or short_name_clean == dev_name_clean.replace("switch", ""):
+                                matching_dev = dev
+                                break
+                if matching_dev:
+                    nodes[switch_id]["attrs"]["device_id"] = matching_dev.id
+                    nodes[switch_id]["attrs"]["device_slug"] = derive_switch_device_slug(
+                        ent_reg, matching_dev.id, name
+                    )
+
+                    dev_model = str(matching_dev.model or "").lower()
+                    dev_manuf = str(matching_dev.manufacturer or "").lower()
+                    dev_name = str(matching_dev.name or "").lower()
+
+                    # Check if this device registry entry suggests it's an AP
+                    if is_access_point_device(matching_dev):
+                        nodes[switch_id]["attrs"]["is_ap"] = True
+
+                    # Check if this device registry entry suggests it's a gateway
+                    if any(k in dev_manuf or k in dev_model or k in dev_name for k in ["router", "gateway", "firewall"]):
+                        nodes[switch_id]["attrs"]["is_gateway"] = True
+
+                    entities = er.async_entries_for_device(ent_reg, matching_dev.id)
+                    if entities:
+                        preferred_sw_ent = next(
+                            (e for e in entities if e.entity_id.endswith("_uptime")),
+                            entities[0],
+                        )
+                        nodes[switch_id]["attrs"]["entity_id"] = preferred_sw_ent.entity_id
             except Exception as e:
                 _LOGGER.error("Error finding switch device: %s", e)
             
@@ -1278,6 +1513,114 @@ class TopologyEngine:
                             ifspeed_map[idx] = int(int(val) / 1000000)
                         except ValueError:
                             continue
+
+            # Build per-port interface error & discard telemetry (from SNMP walk + switch client cache)
+            iferrors_map: dict[int, dict[str, int | bool]] = {}
+            raw_err_cols: dict[int, dict[str, int]] = {}
+            cached_if_errors = (getattr(client, "cache", None) or {}).get("interface_errors") or {}
+            if isinstance(cached_if_errors, dict):
+                for c_idx, c_row in cached_if_errors.items():
+                    if not isinstance(c_row, dict):
+                        continue
+                    try:
+                        idx_i = int(c_idx)
+                    except (TypeError, ValueError):
+                        continue
+                    rec = raw_err_cols.setdefault(idx_i, {})
+                    for src_k, dst_k in (
+                        ("rx_errors", "in_errors"),
+                        ("tx_errors", "out_errors"),
+                        ("rx_discards", "in_discards"),
+                        ("tx_discards", "out_discards"),
+                    ):
+                        if c_row.get(src_k) is not None:
+                            try:
+                                rec[dst_k] = int(c_row[src_k])
+                            except (TypeError, ValueError):
+                                pass
+
+            for data_key, field_name in (
+                ("if_in_errors", "in_errors"),
+                ("if_out_errors", "out_errors"),
+                ("if_in_discards", "in_discards"),
+                ("if_out_discards", "out_discards"),
+            ):
+                for oid_str, val in (data.get(data_key) or []):
+                    parts = oid_str.split(".")
+                    if not parts:
+                        continue
+                    try:
+                        idx_i = int(parts[-1])
+                        int_val = int(val)
+                    except (TypeError, ValueError):
+                        continue
+                    raw_err_cols.setdefault(idx_i, {})[field_name] = int_val
+
+            stressed_ports: list[dict[str, int | str | bool]] = []
+            switch_err_total = 0
+            switch_active_errs = False
+            for idx_i, cols in raw_err_cols.items():
+                in_e = int(cols.get("in_errors", 0))
+                out_e = int(cols.get("out_errors", 0))
+                in_d = int(cols.get("in_discards", 0))
+                out_d = int(cols.get("out_discards", 0))
+                prev = self._prev_port_errors.get((name, idx_i))
+                err_delta = _counter32_delta(in_e, prev["in_errors"] if prev else None) + _counter32_delta(
+                    out_e, prev["out_errors"] if prev else None
+                )
+                disc_delta = _counter32_delta(in_d, prev["in_discards"] if prev else None) + _counter32_delta(
+                    out_d, prev["out_discards"] if prev else None
+                )
+                self._prev_port_errors[(name, idx_i)] = {
+                    "in_errors": in_e,
+                    "out_errors": out_e,
+                    "in_discards": in_d,
+                    "out_discards": out_d,
+                }
+                tot_e = in_e + out_e
+                if tot_e > 0 or err_delta > 0:
+                    entry_err: dict[str, int | bool] = {
+                        "in_errors": in_e,
+                        "out_errors": out_e,
+                        "in_discards": in_d,
+                        "out_discards": out_d,
+                        "port_errors_total": tot_e,
+                        "error_delta": err_delta,
+                        "discard_delta": disc_delta,
+                        "has_port_errors": tot_e > 0,
+                        "active_port_errors": err_delta > 0,
+                    }
+                    iferrors_map[idx_i] = entry_err
+                    switch_err_total += tot_e
+                    if entry_err["active_port_errors"]:
+                        switch_active_errs = True
+                    stressed_ports.append(
+                        {
+                            "if_index": idx_i,
+                            "port": ifname_map.get(idx_i, f"Port {idx_i}"),
+                            "in_errors": in_e,
+                            "out_errors": out_e,
+                            "in_discards": in_d,
+                            "out_discards": out_d,
+                            "error_delta": err_delta,
+                            "discard_delta": disc_delta,
+                            "active": bool(entry_err["active_port_errors"]),
+                        }
+                    )
+
+            if stressed_ports:
+                stressed_ports.sort(key=lambda r: (not r["active"], -(int(r["error_delta"]) + int(r["in_errors"]) + int(r["out_errors"]))))
+                nodes[switch_id]["attrs"]["port_errors_total"] = switch_err_total
+                nodes[switch_id]["attrs"]["active_port_errors"] = switch_active_errs
+                nodes[switch_id]["attrs"]["stressed_ports"] = stressed_ports[:12]
+            else:
+                nodes[switch_id]["attrs"]["port_errors_total"] = 0
+                nodes[switch_id]["attrs"]["active_port_errors"] = False
+                nodes[switch_id]["attrs"]["stressed_ports"] = []
+
+            def _attach_port_errors(edge_attrs: dict, idx_candidate: int | None) -> None:
+                if idx_candidate is not None and idx_candidate in iferrors_map:
+                    edge_attrs.update(iferrors_map[idx_candidate])
 
             # Fetch dot1dBasePortIfIndex to map Bridge Port to ifIndex (used by both LLDP and FDB)
             baseport_map = {}
@@ -1444,9 +1787,11 @@ class TopologyEngine:
                         "bridge_port": port_name_val,
                         "port_name": port_name_val
                     }
-                    speed = ifspeed_map.get(resolved_if_idx) if resolved_if_idx is not None else ifspeed_map.get(local_port)
+                    err_if_idx = resolved_if_idx if resolved_if_idx is not None else local_port
+                    speed = ifspeed_map.get(err_if_idx)
                     if speed is not None:
                         edge_attrs["speed"] = speed
+                    _attach_port_errors(edge_attrs, err_if_idx)
 
                     _LOGGER.debug("Created LLDP edge: %s -> %s on port %s", switch_id, rem_node_id, local_port_name)
                     edges.append({
@@ -1678,6 +2023,7 @@ class TopologyEngine:
                         speed = ifspeed_map.get(lookup_idx)
                         if speed is not None:
                             edge_attrs["speed"] = speed
+                        _attach_port_errors(edge_attrs, lookup_idx)
                             
                         _LOGGER.debug("Created FDB edge: %s -> %s on port %s (%s)", endpoint_id, target_id, port_name, name)
                         edges.append({
@@ -2006,14 +2352,18 @@ class TopologyEngine:
                 del merged_nodes[nid]
         edges = [edge for edge in edges if edge["src"] in merged_nodes and edge["dst"] in merged_nodes]
 
-        # Forcefully tag switches to ensure pop-up works even for stored nodes
+        # Forcefully tag switches (and snmp_switch_manager-backed gateways) to ensure pop-up works even for stored nodes
         for node_id, node in merged_nodes.items():
             if node.get("kind") == "device":
-                name = str(node.get("attrs", {}).get("name") or "")
-                is_ap_by_name = is_access_point_name(name) or node.get("attrs", {}).get("is_ap")
-                if name and not is_ap_by_name and not node.get("attrs", {}).get("is_gateway"):
-                    node["attrs"]["integration"] = "snmp_switch_manager"
-                    node["attrs"]["device_slug"] = name.lower().replace("-", "_").replace(" ", "_").replace(".", "_")
+                attrs = node.setdefault("attrs", {})
+                name = str(attrs.get("name") or "")
+                is_ap_by_name = is_access_point_name(name) or attrs.get("is_ap")
+                is_ssm_node = attrs.get("integration") == "snmp_switch_manager"
+                if name and not is_ap_by_name and (not attrs.get("is_gateway") or is_ssm_node):
+                    attrs["integration"] = "snmp_switch_manager"
+                    attrs["device_slug"] = derive_switch_device_slug(
+                        ent_reg, attrs.get("device_id"), name
+                    )
             
         # 4. Ping unconnected devices that have IPs to wake them up
         unconnected_ips = []
@@ -2053,6 +2403,129 @@ class TopologyEngine:
             for m in known_macs:
                 infra_macs.add(normalize_mac(m))
 
+            def _associate_wireless_client(
+                client_mac_val: str,
+                ap_mac_val: str | None,
+                ap_name_val: str | None,
+                client_ip_val: str | None = None,
+                client_name_val: str | None = None,
+            ) -> bool:
+                nonlocal edges
+                clean_c_mac = normalize_mac(client_mac_val)
+                if not clean_c_mac or clean_c_mac in infra_macs:
+                    return False
+
+                # Find the AP device in HA
+                ap_device = None
+                if ap_mac_val:
+                    ap_device = get_device_by_mac(dev_reg, str(ap_mac_val))
+                    if not ap_device:
+                        clean_ap_mac = normalize_mac(ap_mac_val).lower()
+                        if len(clean_ap_mac) >= 10:
+                            ap_prefix = clean_ap_mac[:10]
+                            for dev in dev_reg.devices:
+                                for conn in dev.connections:
+                                    if len(conn) > 1 and conn[0] == dr.CONNECTION_NETWORK_MAC and conn[1]:
+                                        c_mac = normalize_mac(conn[1]).lower()
+                                        if c_mac.startswith(ap_prefix):
+                                            ap_device = dev
+                                            break
+                                if ap_device:
+                                    break
+                if not ap_device and ap_name_val:
+                    norm_ap_name = normalize_name(ap_name_val)
+                    for dev in dev_reg.devices:
+                        if dev.name and normalize_name(dev.name) == norm_ap_name:
+                            ap_device = dev
+                            break
+
+                ap_node_id = None
+                if ap_device:
+                    for nid, node in merged_nodes.items():
+                        if node.get("attrs", {}).get("device_id") == ap_device.id:
+                            ap_node_id = nid
+                            node["kind"] = "device"
+                            node.setdefault("attrs", {})["state"] = "up"
+                            node["attrs"]["is_ap"] = True
+                            break
+
+                if not ap_node_id and ap_mac_val:
+                    clean_ap_mac = normalize_mac(ap_mac_val)
+                    for nid, node in merged_nodes.items():
+                        n_mac = normalize_mac(node.get("attrs", {}).get("mac"))
+                        if n_mac and n_mac == clean_ap_mac:
+                            ap_node_id = nid
+                            node["kind"] = "device"
+                            node.setdefault("attrs", {})["state"] = "up"
+                            node["attrs"]["is_ap"] = True
+                            break
+
+                if not ap_node_id and ap_name_val:
+                    norm_ap_name = normalize_name(ap_name_val)
+                    for nid, node in merged_nodes.items():
+                        n_name = normalize_name(node.get("attrs", {}).get("name", ""))
+                        if n_name == norm_ap_name or (n_name and norm_ap_name and n_name.replace("ap", "") == norm_ap_name.replace("ap", "")):
+                            ap_node_id = nid
+                            node["kind"] = "device"
+                            node.setdefault("attrs", {})["state"] = "up"
+                            node["attrs"]["is_ap"] = True
+                            break
+
+                if not ap_node_id:
+                    clean_ap_mac = normalize_mac(ap_mac_val) if ap_mac_val else ""
+                    ap_node_id = f"device:ap:{clean_ap_mac}" if clean_ap_mac else f"device:{normalize_name(ap_device.name if ap_device else (ap_name_val or 'AP'))}"
+                    merged_nodes[ap_node_id] = {
+                        "kind": "device",
+                        "attrs": {
+                            "name": str((ap_device.name if ap_device else ap_name_val) or "Wireless Access Point"),
+                            "is_ap": True,
+                            "device_id": ap_device.id if ap_device else None,
+                            "mac": str(ap_mac_val).upper() if ap_mac_val else "",
+                            "ip": "Unknown",
+                            "state": "up"
+                        }
+                    }
+
+                client_node_id = None
+                for nid, node in merged_nodes.items():
+                    n_mac = normalize_mac(node.get("attrs", {}).get("mac"))
+                    if n_mac and n_mac == clean_c_mac:
+                        client_node_id = nid
+                        break
+
+                formatted_mac = parse_mac(client_mac_val) or str(client_mac_val).upper()
+                if not client_node_id:
+                    client_node_id = f"endpoint:{formatted_mac}"
+                    merged_nodes[client_node_id] = {
+                        "kind": "endpoint",
+                        "attrs": {
+                            "name": format_friendly_name(client_name_val or formatted_mac),
+                            "mac": formatted_mac,
+                            "ip": client_ip_val or "Unknown",
+                            "state": "up"
+                        }
+                    }
+                else:
+                    c_attrs = merged_nodes[client_node_id].setdefault("attrs", {})
+                    c_attrs["state"] = "up"
+                    if client_ip_val and (not c_attrs.get("ip") or c_attrs.get("ip") == "Unknown"):
+                        c_attrs["ip"] = client_ip_val
+
+                active_macs.add(clean_c_mac)
+                active_macs.add(formatted_mac)
+
+                if ap_node_id and client_node_id in merged_nodes:
+                    # Authoritative live wireless connection: remove existing edges for this client
+                    edges = [edge for edge in edges if edge.get("src") != client_node_id]
+                    edges.append({
+                        "kind": "fdb",
+                        "src": client_node_id,
+                        "dst": ap_node_id,
+                        "attrs": {"type": "wifi"}
+                    })
+                    return True
+                return False
+
             for state in self.hass.states.async_all():
                 if state.entity_id.startswith("device_tracker."):
                     if state.state not in ["home", "up"]:
@@ -2089,122 +2562,104 @@ class TopologyEngine:
                     if not client_mac:
                         continue
 
-                    clean_c_mac = normalize_mac(client_mac)
-                    if not clean_c_mac:
-                        continue
-                    # Do not treat APs or switches as wireless clients
-                    if clean_c_mac in infra_macs:
-                        continue
-
-                    # Find the AP device in HA
-                    ap_device = None
-                    if ap_mac:
-                        ap_device = get_device_by_mac(dev_reg, str(ap_mac))
-                        if not ap_device:
-                            # Match first 5 bytes prefix (common for multi-BSSID radios)
-                            clean_ap_mac = normalize_mac(ap_mac).lower()
-                            if len(clean_ap_mac) >= 10:
-                                ap_prefix = clean_ap_mac[:10]
-                                for dev in dev_reg.devices:
-                                    for conn in dev.connections:
-                                        if len(conn) > 1 and conn[0] == dr.CONNECTION_NETWORK_MAC and conn[1]:
-                                            c_mac = normalize_mac(conn[1]).lower()
-                                            if c_mac.startswith(ap_prefix):
-                                                ap_device = dev
-                                                break
-                                    if ap_device:
-                                        break
-                    if not ap_device and ap_name:
-                        norm_ap_name = normalize_name(ap_name)
-                        for dev in dev_reg.devices:
-                            if dev.name and normalize_name(dev.name) == norm_ap_name:
-                                ap_device = dev
-                                break
-
-                    ap_node_id = None
-                    if ap_device:
-                        # Find AP node in merged_nodes by device_id
-                        for nid, node in merged_nodes.items():
-                            if node.get("attrs", {}).get("device_id") == ap_device.id:
-                                ap_node_id = nid
-                                node.setdefault("attrs", {})["state"] = "up"
-                                node["attrs"]["is_ap"] = True
-                                break
-
-                    # If not matched by device_id, match by MAC directly in merged_nodes
-                    if not ap_node_id and ap_mac:
-                        clean_ap_mac = normalize_mac(ap_mac)
-                        for nid, node in merged_nodes.items():
-                            n_mac = normalize_mac(node.get("attrs", {}).get("mac"))
-                            if n_mac and n_mac == clean_ap_mac:
-                                ap_node_id = nid
-                                node.setdefault("attrs", {})["state"] = "up"
-                                node["attrs"]["is_ap"] = True
-                                break
-
-                    # If not matched by MAC, match by name directly in merged_nodes
-                    if not ap_node_id and ap_name:
-                        norm_ap_name = normalize_name(ap_name)
-                        for nid, node in merged_nodes.items():
-                            n_name = normalize_name(node.get("attrs", {}).get("name", ""))
-                            if n_name == norm_ap_name or (n_name and norm_ap_name and n_name.replace("ap", "") == norm_ap_name.replace("ap", "")):
-                                ap_node_id = nid
-                                node.setdefault("attrs", {})["state"] = "up"
-                                node["attrs"]["is_ap"] = True
-                                break
-
-                    if not ap_node_id:
-                        clean_ap_mac = normalize_mac(ap_mac) if ap_mac else ""
-                        ap_node_id = f"device:ap:{clean_ap_mac}" if clean_ap_mac else f"device:{normalize_name(ap_device.name if ap_device else (ap_name or 'AP'))}"
-                        merged_nodes[ap_node_id] = {
-                            "kind": "device",
-                            "attrs": {
-                                "name": str((ap_device.name if ap_device else ap_name) or "Wireless Access Point"),
-                                "is_ap": True,
-                                "device_id": ap_device.id if ap_device else None,
-                                "mac": str(ap_mac).upper() if ap_mac else "",
-                                "ip": "Unknown",
-                                "state": "up"
-                            }
-                        }
-
-                    # Check if client already exists in merged_nodes by normalized MAC
-                    client_node_id = None
-                    for nid, node in merged_nodes.items():
-                        n_mac = normalize_mac(node.get("attrs", {}).get("mac"))
-                        if n_mac and n_mac == clean_c_mac:
-                            client_node_id = nid
-                            break
-
-                    if not client_node_id:
-                        formatted_mac = parse_mac(client_mac) or str(client_mac).upper()
-                        client_node_id = f"endpoint:{formatted_mac}"
-                        client_name = state.attributes.get("host_name") or state.attributes.get("friendly_name") or formatted_mac
-                        merged_nodes[client_node_id] = {
-                            "kind": "endpoint",
-                            "attrs": {
-                                "name": format_friendly_name(client_name),
-                                "mac": formatted_mac,
-                                "ip": state.attributes.get("ip") or "Unknown",
-                                "state": "up"
-                            }
-                        }
-                    else:
-                        merged_nodes[client_node_id].setdefault("attrs", {})["state"] = "up"
-
-                    active_macs.add(clean_c_mac)
-
-                    if ap_node_id and client_node_id in merged_nodes:
-                        # Authoritative live wireless connection: remove existing edges for this client
-                        edges = [edge for edge in edges if edge.get("src") != client_node_id]
-                        edges.append({
-                            "kind": "fdb",
-                            "src": client_node_id,
-                            "dst": ap_node_id,
-                            "attrs": {"type": "wifi"}
-                        })
+                    if _associate_wireless_client(
+                        client_mac,
+                        ap_mac,
+                        ap_name,
+                        client_ip_val=state.attributes.get("ip"),
+                        client_name_val=state.attributes.get("host_name") or state.attributes.get("friendly_name"),
+                    ):
                         wireless_overrides += 1
-                        _LOGGER.debug("Mapped wireless client %s to AP %s via integration attribute", client_mac, ap_node_id)
+                        _LOGGER.debug("Mapped wireless client %s to AP via integration attribute", client_mac)
+
+            # 5.1 Live UniFi Controller Client Association (covers active Wi-Fi clients whose device_tracker is disabled_by integration)
+            unifi_entries = self.hass.config_entries.async_entries("unifi") if hasattr(self.hass, "config_entries") else []
+            now_ts = time.time()
+            unifi_mapped = 0
+            for u_entry in unifi_entries:
+                hub = getattr(u_entry, "runtime_data", None)
+                api = getattr(hub, "api", None)
+                u_clients = getattr(api, "clients", None)
+                if not u_clients or not hasattr(u_clients, "values"):
+                    continue
+                det_time = 300
+                try:
+                    det_time = int((getattr(u_entry, "options", None) or {}).get("detection_time", 300))
+                except (TypeError, ValueError):
+                    det_time = 300
+                fresh_window = max(600, det_time * 2)
+                for u_client in list(u_clients.values()):
+                    if getattr(u_client, "blocked", False) or getattr(u_client, "is_wired", False):
+                        continue
+                    c_mac = getattr(u_client, "mac", None)
+                    raw_c = getattr(u_client, "raw", None) or {}
+                    ap_mac = getattr(u_client, "access_point_mac", None) or (raw_c.get("ap_mac") if isinstance(raw_c, dict) else None)
+                    if not c_mac or not ap_mac:
+                        continue
+                    last_seen = getattr(u_client, "last_seen", None)
+                    if isinstance(last_seen, (int, float)) and last_seen > 0 and (now_ts - float(last_seen)) > fresh_window:
+                        continue
+                    if _associate_wireless_client(
+                        str(c_mac),
+                        str(ap_mac),
+                        None,
+                        client_ip_val=getattr(u_client, "ip", None),
+                        client_name_val=getattr(u_client, "name", None) or getattr(u_client, "hostname", None),
+                    ):
+                        unifi_mapped += 1
+            if unifi_mapped > 0:
+                _LOGGER.info("Mapped %d active wireless clients from UniFi controller runtime", unifi_mapped)
+
+            # 5.1b Live UniFi AP Mesh Uplink Association (links wireless mesh APs like AP Garage -> AP Gym)
+            for u_entry in unifi_entries:
+                hub = getattr(u_entry, "runtime_data", None)
+                api = getattr(hub, "api", None)
+                u_devices = getattr(api, "devices", None)
+                if not u_devices or not hasattr(u_devices, "values"):
+                    continue
+                for u_dev in list(u_devices.values()):
+                    raw_d = getattr(u_dev, "raw", None) or {}
+                    if not isinstance(raw_d, dict):
+                        continue
+                    ap_mac_raw = getattr(u_dev, "mac", None) or raw_d.get("mac")
+                    if not ap_mac_raw:
+                        continue
+                    clean_ap = normalize_mac(ap_mac_raw)
+                    if not clean_ap:
+                        continue
+                    uplink = raw_d.get("uplink") or {}
+                    if not isinstance(uplink, dict) or uplink.get("type") != "wireless":
+                        continue
+                    parent_mac_raw = uplink.get("uplink_mac") or uplink.get("ap_mac")
+                    clean_parent = normalize_mac(parent_mac_raw) if parent_mac_raw else ""
+                    if not clean_parent or clean_parent == clean_ap:
+                        continue
+
+                    child_nid = None
+                    parent_nid = None
+                    for nid, node in merged_nodes.items():
+                        nm = normalize_mac(node.get("attrs", {}).get("mac"))
+                        if nm == clean_ap:
+                            child_nid = nid
+                        elif nm == clean_parent:
+                            parent_nid = nid
+                    if child_nid and parent_nid and child_nid != parent_nid:
+                        merged_nodes[child_nid]["kind"] = "device"
+                        merged_nodes[child_nid].setdefault("attrs", {})["is_ap"] = True
+                        merged_nodes[parent_nid]["kind"] = "device"
+                        merged_nodes[parent_nid].setdefault("attrs", {})["is_ap"] = True
+                        edges = [edge for edge in edges if edge.get("src") != child_nid]
+                        edges.append(
+                            {
+                                "kind": "fdb",
+                                "src": child_nid,
+                                "dst": parent_nid,
+                                "attrs": {
+                                    "type": "mesh",
+                                    "bridge_port": "Mesh Uplink",
+                                },
+                            }
+                        )
 
             if wireless_overrides > 0:
                 _LOGGER.info("Successfully mapped %d wireless clients to APs using live state data", wireless_overrides)
@@ -2368,27 +2823,9 @@ class TopologyEngine:
         except Exception as mesh_err:
             _LOGGER.error("Error during AP mesh override: %s", mesh_err)
 
-        # 5.6 Infrastructure Endpoint Purge: Ensure no AP or Switch MAC ever exists as an endpoint
-        infra_macs_all = set()
-        for nid, node in merged_nodes.items():
-            if node.get("kind") == "device" or node.get("attrs", {}).get("is_ap") or node.get("attrs", {}).get("is_gateway"):
-                m = node.get("attrs", {}).get("mac")
-                if m:
-                    infra_macs_all.add(normalize_mac(m))
-        for nid in list(merged_nodes.keys()):
-            node = merged_nodes[nid]
-            if node.get("kind") == "endpoint":
-                m = normalize_mac(node.get("attrs", {}).get("mac"))
-                name = normalize_name(node.get("attrs", {}).get("name", ""))
-                is_infra = (m and m in infra_macs_all) or (name and (name.startswith("ap") or name.startswith("switch") or "gateway" in name))
-                if is_infra:
-                    _LOGGER.info("Purging duplicate endpoint node %s (%s) representing infrastructure device", nid, node.get("attrs", {}).get("name"))
-                    del merged_nodes[nid]
-                    edges = [e for e in edges if e.get("src") != nid and e.get("dst") != nid]
-
-        # 7. Rename ALL AP nodes to "device:ap:..." to satisfy card layout first
+        # 5.6 Promote ALL AP nodes to kind="device" and rename to "device:ap:..." BEFORE purging duplicate endpoints
         for nid, node in list(merged_nodes.items()):
-            if node["attrs"].get("is_ap"):
+            if node.get("attrs", {}).get("is_ap"):
                 node["kind"] = "device"
                 ap_mac_val = node["attrs"].get("mac")
                 if ap_mac_val:
@@ -2396,15 +2833,41 @@ class TopologyEngine:
                     new_nid = f"device:ap:{clean_ap_mac}"
                     if nid != new_nid:
                         _LOGGER.debug("Renaming AP node %s to %s to satisfy card layout", nid, new_nid)
-                        merged_nodes[new_nid] = node
+                        if new_nid in merged_nodes:
+                            # Merge any missing attributes into existing canonical AP node
+                            for k, v in node.get("attrs", {}).items():
+                                if v and not merged_nodes[new_nid].get("attrs", {}).get(k):
+                                    merged_nodes[new_nid].setdefault("attrs", {})[k] = v
+                            merged_nodes[new_nid]["kind"] = "device"
+                            merged_nodes[new_nid].setdefault("attrs", {})["is_ap"] = True
+                        else:
+                            merged_nodes[new_nid] = node
                         del merged_nodes[nid]
-                        
+
                         # Remap edges for the renamed node
                         for edge in edges:
                             if edge["src"] == nid:
                                 edge["src"] = new_nid
                             if edge["dst"] == nid:
                                 edge["dst"] = new_nid
+
+        # 5.7 Infrastructure Endpoint Purge: Ensure no AP or Switch MAC ever exists as a duplicate endpoint
+        infra_macs_all = set()
+        for nid, node in merged_nodes.items():
+            if node.get("kind") == "device" or node.get("attrs", {}).get("is_gateway"):
+                m = node.get("attrs", {}).get("mac")
+                if m:
+                    infra_macs_all.add(normalize_mac(m))
+        for nid in list(merged_nodes.keys()):
+            node = merged_nodes[nid]
+            if node.get("kind") == "endpoint" and not node.get("attrs", {}).get("is_ap"):
+                m = normalize_mac(node.get("attrs", {}).get("mac"))
+                name = normalize_name(node.get("attrs", {}).get("name", ""))
+                is_infra = (m and m in infra_macs_all) or (name and (name.startswith("ap") or name.startswith("switch") or "gateway" in name))
+                if is_infra:
+                    _LOGGER.info("Purging duplicate endpoint node %s (%s) representing infrastructure device", nid, node.get("attrs", {}).get("name"))
+                    del merged_nodes[nid]
+                    edges = [e for e in edges if e.get("src") != nid and e.get("dst") != nid]
 
         # 6. Strict Deduplication for Parent Devices (Switches, APs, Gateways)
         # Multi-NIC Endpoints retain separate nodes, but parent infrastructure nodes are consolidated into 1 single node.
@@ -2551,11 +3014,46 @@ class TopologyEngine:
                         attrs["name"] = format_friendly_name(matching_device.name)
                     attrs["device_id"] = matching_device.id
 
+                    # Record primary non-network hardware integration domain & model/manufacturer for accurate multi-NIC grouping
+                    tracker_only_domains = {"snmp_network_manager", "snmp_switch_manager", "unifi", "hacs"}
+                    comp_devs = get_composite_devices(dev_reg, matching_device)
+                    hw_domain = None
+                    hw_mfg = matching_device.manufacturer or None
+                    hw_model = matching_device.model or None
+                    for c_dev in comp_devs:
+                        if not hw_mfg and getattr(c_dev, "manufacturer", None):
+                            hw_mfg = c_dev.manufacturer
+                        if not hw_model and getattr(c_dev, "model", None):
+                            hw_model = c_dev.model
+                        if not hw_domain:
+                            for ident in getattr(c_dev, "identifiers", ()) or ():
+                                if len(ident) >= 1 and str(ident[0]) not in tracker_only_domains:
+                                    hw_domain = str(ident[0])
+                                    break
                     # Sync the primary IP of the device from its HA entity states
                     dev_entities = get_all_device_entities(ent_reg, dev_reg, matching_device, include_disabled=True)
-                    primary_ip = extract_ip_from_entities(self.hass, dev_entities)
-                    if primary_ip:
-                        attrs["ip"] = primary_ip
+                    if not hw_domain:
+                        for ent in dev_entities:
+                            plat = getattr(ent, "platform", None)
+                            if plat and str(plat) not in tracker_only_domains:
+                                hw_domain = str(plat)
+                                break
+                    attrs["device_domain"] = hw_domain
+                    if hw_mfg:
+                        attrs["manufacturer"] = str(hw_mfg)
+                    if hw_model:
+                        attrs["model"] = str(hw_model)
+                    # Only fill missing IP from entities belonging directly to matching_device
+                    # (never pull from composite sibling NICs or clobber a known per-MAC ARP/UniFi IP)
+                    existing_ip = attrs.get("ip")
+                    if not existing_ip or str(existing_ip) == "Unknown":
+                        own_entities = [
+                            ent for ent in dev_entities
+                            if getattr(ent, "device_id", None) == matching_device.id
+                        ]
+                        primary_ip = extract_ip_from_entities(self.hass, own_entities, target_mac=mac_key)
+                        if primary_ip:
+                            attrs["ip"] = primary_ip
                     dev_entities = get_all_device_entities(ent_reg, dev_reg, matching_device, include_disabled=False)
                     attrs["state"] = resolve_device_state(self.hass, matching_device, dev_entities, attrs.get("state", "down"))
                 elif node.get("kind") == "endpoint" and mac_key and attrs.get("device_id"):
@@ -2750,6 +3248,8 @@ class TopologyEngine:
                 n_attrs = node.setdefault("attrs", {})
                 if n_attrs.get("name"):
                     n_attrs["name"] = format_friendly_name(n_attrs["name"])
+
+        compute_multi_nic_overall_states(merged_nodes, edges)
 
         snapshot = {
             "snapshot_id": f"snap_{int(time.time())}",
@@ -3048,6 +3548,10 @@ class TopologyEngine:
                 baseports,
                 if_macs,
                 if_operstatus,
+                if_in_errors,
+                if_out_errors,
+                if_in_discards,
+                if_out_discards,
                 ip_forwarding,
             ) = await asyncio.gather(
                 _walk(OID_ARP_MAC, "arp_mac"),
@@ -3066,6 +3570,10 @@ class TopologyEngine:
                 _walk("1.3.6.1.2.1.17.1.4.1.2", "baseports"),
                 _walk("1.3.6.1.2.1.2.2.1.6", "if_macs"),
                 _walk("1.3.6.1.2.1.2.2.1.8", "if_operstatus"),
+                _walk(OID_IF_IN_ERRORS, "if_in_errors"),
+                _walk(OID_IF_OUT_ERRORS, "if_out_errors"),
+                _walk(OID_IF_IN_DISCARDS, "if_in_discards"),
+                _walk(OID_IF_OUT_DISCARDS, "if_out_discards"),
                 _get("1.3.6.1.2.1.4.1.0", "ip_forwarding"),
             )
 
@@ -3115,6 +3623,10 @@ class TopologyEngine:
                 "baseports": baseports,
                 "if_macs": if_macs,
                 "if_operstatus": if_operstatus,
+                "if_in_errors": if_in_errors,
+                "if_out_errors": if_out_errors,
+                "if_in_discards": if_in_discards,
+                "if_out_discards": if_out_discards,
                 "ip_forwarding": ip_forwarding,
                 "aruba_ai_ap_macs": conditional_results.get("aruba_ai_ap_macs"),
                 "aruba_ai_ap_names": conditional_results.get("aruba_ai_ap_names"),

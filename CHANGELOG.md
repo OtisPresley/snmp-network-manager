@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.10] - 2026-12-29
+
+### ✨ Added
+- 🗺️ **Visual Port Error Badges & Spotlight Mode on Map (`snmp-network-manager-card.js`)**: Added crimson/coral error-edge styling, clickable midpoint `!` SVG badges on errored edges (tracking smoothly with Force layout & drag), switch corner error-count badges, and a clickable **Port Errors** summary pill that spotlights errored edges/switches and shows a port-by-port breakdown strip.
+- 🔗 **Consolidated Multi-NIC Map Nodes (`snmp-network-manager-card.js`)**: Consolidated verified multi-NIC sibling endpoints (e.g., Wired + Wi-Fi on the same desktop/laptop) into **1 Map node with 1 link per interface** (with combined IP tooltips and synced drag), while keeping List and Grouped views per-interface.
+
+### 🐛 Fixed
+- 📡 **Wireless Mesh AP Retention & Orphan Client Prevention (`topology.py`, `snmp-network-manager-card.js`)**: Promoted `is_ap` nodes to `kind="device"` and `device:ap:<MAC>` *before* Step 5.7 infrastructure endpoint purge so wireless mesh APs learned via FDB (e.g., `AP Garage`) are never purged or leave their clients orphaned, added Step 5.1b UniFi runtime wireless mesh uplink resolution (`AP Garage -> AP Gym`), and ensured AP `(N)` client count badges count only unique consolidated endpoint clients (excluding wireless mesh AP peers).
+- 🌐 **Per-MAC IP Preservation for Multi-NIC Devices (`topology.py`)**: Scoped `extract_ip_from_entities()` to the endpoint's own `matching_device` and MAC, preventing composite sibling NICs from overwriting a known per-MAC ARP/UniFi IP address.
+- ⚠️ **Accurate Port Error Counting (`topology.py`)**: Excluded pure buffer `out_discards` (with zero RX/TX errors) from flagging `has_port_errors` / `stressed_ports`, while retaining discard counters in edge tooltips.
+
+## [0.1.9] - 2026-12-29
+
+### ✨ Added
+- ⚠️ **Switch Port Error & Discard Telemetry on Topology Edges (`topology.py`, `snmp-network-manager-card.js`)**: Polled IF-MIB `ifInErrors`, `ifOutErrors`, `ifInDiscards`, and `ifOutDiscards` (merged with `snmp_switch_manager` client caches) with per-poll counter deltas, highlighting active port-error edges in animated red and historical error edges in amber with tooltips, summary bar counts, switch hover summaries, and List/Grouped badges.
+
+### 🐛 Fixed
+- 🔌 **Area-Prefixed Switch Card Correlation (`topology.py`, `snmp-network-manager-card.js`)**: Derived exact `snmp_switch_manager` entity prefixes (`derive_switch_device_slug()` + client-side `_resolveSwitchCardPrefix()`) and preferred `config_entry_id` matching so clicking switch map icons on area-prefixed HA setups never fails with `"Auto-discovery found no matching ports"`.
+- 📶 **Live UniFi Runtime Wireless Mapping (`topology.py`)**: Added Step 5.1 to map active wireless clients from loaded `unifi` config entries (`entry.runtime_data.api.clients`) even when individual client `device_tracker` entities are `disabled_by: integration`.
+- 🔋 **Duplicate Multi-Entry HA Device Entity Resolution (`topology.py`)**: Extended `get_composite_devices()` to match sibling HA devices sharing non-network integration identifiers or exact MAC connections so battery-powered devices (e.g., X-Sense smoke alarms) and multi-integration appliances resolve their live entities and report `asleep`/`up` accurately instead of `down`.
+- 🧩 **Strict Multi-NIC Grouping & Overall Online/Down Status (`topology.py`, `snmp-network-manager-card.js`)**: Prevented `_getSiblingNics()` and backend `compute_multi_nic_overall_states()` from combining dual Wi-Fi endpoints with different IPs or distinct hardware integrations sharing a room name, and reflected the best overall state (`up > asleep > away > down`) consistently across Map, List, Grouped, Summary Bar, and Device Details views while preserving per-interface status.
+
 ## [0.1.8] - 2026-12-29
 
 ### ⚡ Improved

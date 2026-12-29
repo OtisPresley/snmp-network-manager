@@ -969,6 +969,514 @@ class TestCorrelation(unittest.TestCase):
         self.assertEqual(nodes[c1_edges[0]["dst"]]["attrs"]["ip"], "192.168.84.41")
         self.assertEqual(nodes[c2_edges[0]["dst"]]["attrs"]["ip"], "192.168.84.43")
 
+    def test_derive_switch_device_slug_area_prefixed_and_fallback(self):
+        """derive_switch_device_slug detects area-prefixed entity IDs from uptime sensor or switch entities."""
+        from custom_components.snmp_network_manager.topology import (
+            derive_switch_device_slug,
+        )
+
+        # Case 1: Area-prefixed uptime sensor (e.g. OCI Cloud Lab Theater / Study areas)
+        self.entities["e1"] = MagicMock(
+            device_id="dev_bonus",
+            platform="snmp_switch_manager",
+            entity_id="switch.theater_switch_bonuscloset_gi1_0_1",
+        )
+        self.entities["e2"] = MagicMock(
+            device_id="dev_bonus",
+            platform="snmp_switch_manager",
+            entity_id="sensor.theater_switch_bonuscloset_uptime",
+        )
+        # Case 2: Only switch entities (common prefix extraction)
+        self.entities["e3"] = MagicMock(
+            device_id="dev_study",
+            platform="snmp_switch_manager",
+            entity_id="switch.study_switch_study_gi1_0_1",
+        )
+        self.entities["e4"] = MagicMock(
+            device_id="dev_study",
+            platform="snmp_switch_manager",
+            entity_id="switch.study_switch_study_gi1_0_2",
+        )
+
+        self.assertEqual(
+            derive_switch_device_slug(self.ent_reg, "dev_bonus", "SWITCH-BONUSCLOSET"),
+            "theater_switch_bonuscloset",
+        )
+        self.assertEqual(
+            derive_switch_device_slug(self.ent_reg, "dev_study", "switch-study"),
+            "study_switch_study",
+        )
+        self.assertEqual(
+            derive_switch_device_slug(self.ent_reg, "dev_missing", "hades.otispresley.com"),
+            "hades_otispresley_com",
+        )
+
+    def test_fetch_topology_surfaces_port_errors_and_area_slug(self):
+        """fetch_topology attaches IF-MIB port errors/deltas to edges & switch nodes and preserves area-prefixed device_slug."""
+        import asyncio
+        from unittest.mock import patch
+        from custom_components.snmp_network_manager.topology import (
+            OID_IF_IN_DISCARDS,
+            OID_IF_IN_ERRORS,
+            OID_IF_NAME,
+            OID_IF_OUT_DISCARDS,
+            OID_IF_OUT_ERRORS,
+            OID_Q_FDB_PORT,
+            TopologyEngine,
+        )
+
+        sw_dev = MockDevice(
+            id="dev_bonus_1",
+            name="SWITCH-BONUSCLOSET",
+        )
+        sw_dev.config_entries = {"entry_bonus"}
+        self.devices["dev_bonus_1"] = sw_dev
+        self.entities["e_up"] = MagicMock(
+            device_id="dev_bonus_1",
+            platform="snmp_switch_manager",
+            entity_id="sensor.theater_switch_bonuscloset_uptime",
+            disabled_by=None,
+            hidden_by=None,
+        )
+        self.entities["e_p6"] = MagicMock(
+            device_id="dev_bonus_1",
+            platform="snmp_switch_manager",
+            entity_id="switch.theater_switch_bonuscloset_gi1_0_6",
+            disabled_by=None,
+            hidden_by=None,
+        )
+
+        poll_num = {"n": 0}
+
+        class FakeSwitchClient:
+            host = "172.28.0.1"
+            cache = {}
+
+            async def _async_get_one(self, oid):
+                if oid == "1.3.6.1.2.1.1.1.0":
+                    return "Dell EMC N3048EP-ON"
+                return None
+
+            async def _async_walk(self, oid):
+                if oid == OID_IF_NAME:
+                    return [(f"{OID_IF_NAME}.6", "Gi1/0/6")]
+                if oid == "1.3.6.1.2.1.17.1.4.1.2":
+                    return [("1.3.6.1.2.1.17.1.4.1.2.6", "6")]
+                if oid == OID_Q_FDB_PORT:
+                    # Endpoint E0:DA:DC:04:00:3D on VLAN 12 port 6
+                    return [(f"{OID_Q_FDB_PORT}.12.224.218.220.4.0.61", "6")]
+                if oid == OID_IF_IN_ERRORS:
+                    return [(f"{OID_IF_IN_ERRORS}.6", "10" if poll_num["n"] == 1 else "40")]
+                if oid == OID_IF_OUT_ERRORS:
+                    return [(f"{OID_IF_OUT_ERRORS}.6", "5" if poll_num["n"] == 1 else "35")]
+                if oid == OID_IF_IN_DISCARDS:
+                    return [(f"{OID_IF_IN_DISCARDS}.6", "0" if poll_num["n"] == 1 else "10")]
+                if oid == OID_IF_OUT_DISCARDS:
+                    return [(f"{OID_IF_OUT_DISCARDS}.6", "0" if poll_num["n"] == 1 else "10")]
+                return []
+
+        sw_entry = MagicMock(
+            entry_id="entry_bonus",
+            title="SWITCH-BONUSCLOSET",
+            domain="snmp_switch_manager",
+            data={"host": "172.28.0.1"},
+        )
+        sw_entry.runtime_data = MagicMock(client=FakeSwitchClient())
+
+        self.hass.config_entries = MagicMock()
+        self.hass.config_entries.async_entries.return_value = [sw_entry]
+        self.hass.config_entries.async_get_entry.side_effect = (
+            lambda eid: sw_entry if eid == "entry_bonus" else None
+        )
+        self.hass.states.async_all.return_value = []
+
+        engine = TopologyEngine(self.hass, entry_id=None)
+        with patch("custom_components.snmp_network_manager.topology.read_local_arp", return_value={}):
+            poll_num["n"] = 1
+            snap1 = asyncio.run(engine.fetch_topology())
+            poll_num["n"] = 2
+            snap2 = asyncio.run(engine.fetch_topology())
+
+        # Area-prefixed device_slug preserved
+        sw_node = snap2["graph"]["nodes"]["device:SWITCH-BONUSCLOSET"]
+        self.assertEqual(sw_node["attrs"]["device_slug"], "theater_switch_bonuscloset")
+        self.assertTrue(sw_node["attrs"]["active_port_errors"])
+        self.assertEqual(sw_node["attrs"]["port_errors_total"], 75)
+        self.assertEqual(len(sw_node["attrs"]["stressed_ports"]), 1)
+        self.assertEqual(sw_node["attrs"]["stressed_ports"][0]["port"], "Gi1/0/6")
+
+        # Baseline poll 1 has has_port_errors=True, active_port_errors=False (no prior sample)
+        e1 = next(e for e in snap1["graph"]["edges"] if e.get("src") == "endpoint:E0:DA:DC:04:00:3D")
+        self.assertTrue(e1["attrs"]["has_port_errors"])
+        self.assertFalse(e1["attrs"]["active_port_errors"])
+
+        # Poll 2 reflects active Port Stress delta (+30 in + 30 out = +60 errors, +20 discards)
+        e2 = next(e for e in snap2["graph"]["edges"] if e.get("src") == "endpoint:E0:DA:DC:04:00:3D")
+        self.assertTrue(e2["attrs"]["active_port_errors"])
+        self.assertEqual(e2["attrs"]["error_delta"], 60)
+        self.assertEqual(e2["attrs"]["discard_delta"], 20)
+        self.assertEqual(e2["attrs"]["in_errors"], 40)
+        self.assertEqual(e2["attrs"]["out_errors"], 35)
+
+    def test_composite_device_shared_identifier_resolves_xsense_asleep(self):
+        """Duplicate HA devices sharing a non-network identifier (e.g. X-Sense) resolve entities and report asleep instead of down."""
+        from custom_components.snmp_network_manager.topology import (
+            get_primary_device,
+        )
+
+        # Empty duplicate device holding SNMP MAC + X-Sense serial
+        dev_empty = MockDevice(
+            "dev_xs_empty",
+            "Hallway 1",
+            identifiers={
+                ("snmp_network_manager", "78:1c:3c:d0:21:b4"),
+                ("xsense", "3B247B78D22811F09D36F919F3A412BD"),
+            },
+            manufacturer="X-Sense",
+            model="SC07-WX",
+        )
+        # Sibling device holding the exact same X-Sense serial + live entities
+        dev_rich = MockDevice(
+            "dev_xs_rich",
+            "Hallway 1",
+            identifiers={("xsense", "3B247B78D22811F09D36F919F3A412BD")},
+            manufacturer="X-Sense",
+            model="SC07-WX",
+        )
+        self.devices["dev_xs_empty"] = dev_empty
+        self.devices["dev_xs_rich"] = dev_rich
+
+        smoke_ent = MockEntity(
+            "binary_sensor.hallway_1_smoke", "dev_xs_rich", "xsense", "xs_smoke_1", "binary_sensor"
+        )
+        batt_ent = MockEntity(
+            "sensor.hallway_1_battery", "dev_xs_rich", "xsense", "xs_batt_1", "sensor", device_class="battery"
+        )
+        self.entities["binary_sensor.hallway_1_smoke"] = smoke_ent
+        self.entities["sensor.hallway_1_battery"] = batt_ent
+
+        self.hass.states.get = lambda eid: {
+            "binary_sensor.hallway_1_smoke": MagicMock(state="off", attributes={}),
+            "sensor.hallway_1_battery": MagicMock(state="100", attributes={"device_class": "battery"}),
+        }.get(eid)
+
+        primary = get_primary_device(self.dev_reg, self.ent_reg, dev_empty)
+        self.assertEqual(primary.id, "dev_xs_rich")
+
+        all_ents = get_all_device_entities(self.ent_reg, self.dev_reg, primary, include_disabled=False)
+        self.assertEqual(len(all_ents), 2)
+        state = resolve_device_state(self.hass, primary, all_ents, "down")
+        self.assertEqual(state, "asleep")
+
+    def test_unifi_runtime_maps_disabled_tracker_wireless_client_to_ap(self):
+        """Step 5.1 maps active UniFi wireless clients (e.g. Dryer with disabled device_tracker) to their AP."""
+        import asyncio
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from custom_components.snmp_network_manager.topology import TopologyEngine
+
+        ap_dev = MockDevice(
+            "dev_ap_master",
+            "AP Master",
+            connections={(mock_dr.CONNECTION_NETWORK_MAC, "9c:05:d6:af:37:d1")},
+            manufacturer="Ubiquiti",
+            model="U7 Pro",
+        )
+        self.devices["dev_ap_master"] = ap_dev
+
+        unifi_client = SimpleNamespace(
+            mac="34:55:e5:41:37:b6",
+            access_point_mac="9c:05:d6:af:37:d1",
+            is_wired=False,
+            blocked=False,
+            ip="10.0.12.181",
+            name="Dryer Laundryroom",
+            hostname="dryer-laundryroom",
+            last_seen=time.time(),
+            raw={"ap_mac": "9c:05:d6:af:37:d1"},
+        )
+        unifi_entry = MagicMock(
+            domain="unifi",
+            options={"detection_time": 300},
+            runtime_data=SimpleNamespace(
+                api=SimpleNamespace(clients={"34:55:e5:41:37:b6": unifi_client})
+            ),
+        )
+
+        self.hass.config_entries = MagicMock()
+        self.hass.config_entries.async_entries.side_effect = (
+            lambda dom: [unifi_entry] if dom == "unifi" else []
+        )
+        self.hass.config_entries.async_get_entry.return_value = None
+        self.hass.states.async_all.return_value = []
+
+        engine = TopologyEngine(self.hass, entry_id=None)
+        with patch("custom_components.snmp_network_manager.topology.read_local_arp", return_value={}):
+            snap = asyncio.run(engine.fetch_topology())
+
+        nodes = snap["graph"]["nodes"]
+        edges = snap["graph"]["edges"]
+        self.assertIn("endpoint:34:55:E5:41:37:B6", nodes)
+        self.assertEqual(nodes["endpoint:34:55:E5:41:37:B6"]["attrs"]["state"], "up")
+        dryer_edges = [e for e in edges if e.get("src") == "endpoint:34:55:E5:41:37:B6"]
+        self.assertEqual(len(dryer_edges), 1)
+        self.assertEqual(dryer_edges[0]["dst"], "device:ap:9C05D6AF37D1")
+        self.assertEqual(dryer_edges[0]["attrs"]["type"], "wifi")
+
+    def test_frontend_sibling_nic_combining_rules(self):
+        """Card _getSiblingNics never combines dual-WiFi with different IPs or conflicting hardware integrations, but still pairs Wired+WiFi NICs."""
+        import quickjs
+
+        js_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "custom_components",
+                "snmp_network_manager",
+                "frontend",
+                "snmp-network-manager-card.js",
+            )
+        )
+        with open(js_path, "r", encoding="utf-8") as f:
+            src = f.read().replace("import.meta.url", '"http://localhost/card.js?v=0.1.8"')
+
+        ctx = quickjs.Context()
+        ctx.eval(
+            """
+            class HTMLElement { attachShadow() { return { innerHTML: '', querySelector: () => null, getElementById: () => null }; } }
+            const customElements = { _m: {}, get(k) { return this._m[k]; }, define(k, v) { this._m[k] = v; } };
+            const window = {};
+            """
+        )
+        ctx.eval(src)
+        res = ctx.eval(
+            """
+            const CardCls = customElements.get('snmp-network-manager-card');
+            const card = Object.create(CardCls.prototype);
+            card._nodes = {
+                'device:ap:MASTER': { kind: 'device', attrs: { name: 'AP Master', is_ap: true } },
+                'device:switch-study': { kind: 'device', attrs: { name: 'switch-study' } },
+                // Case 1: Two Wi-Fi endpoints with different IPs sharing room name 'Master'
+                'endpoint:AA:1': { kind: 'endpoint', attrs: { name: 'Master', ip: '10.0.12.111', device_id: 'd_diffuser', device_domain: 'tuya', state: 'up' } },
+                'endpoint:AA:2': { kind: 'endpoint', attrs: { name: 'Master', ip: '10.0.12.157', device_id: 'd_xsense', device_domain: 'xsense', state: 'asleep' } },
+                // Case 2: Wired Reolink camera + Wi-Fi X-Sense sharing room name 'Foyer'
+                'endpoint:BB:1': { kind: 'endpoint', attrs: { name: 'Foyer', ip: '10.0.12.121', device_id: 'd_reolink', device_domain: 'reolink', state: 'up' } },
+                'endpoint:BB:2': { kind: 'endpoint', attrs: { name: 'Foyer', ip: '10.0.12.152', device_id: 'd_xs_foyer', device_domain: 'xsense', state: 'asleep' } },
+                // Case 3: Genuine multi-NIC laptop (Wired SNMP tracker + Wi-Fi UniFi tracker)
+                'endpoint:CC:1': { kind: 'endpoint', attrs: { name: 'Jamie Workdfn', ip: '10.0.12.110', device_id: 'd_snmp', device_domain: null, state: 'up' } },
+                'endpoint:CC:2': { kind: 'endpoint', attrs: { name: 'Jamie Workdfn', ip: '10.0.12.177', device_id: 'd_unifi', device_domain: null, state: 'down' } },
+            };
+            card._edges = [
+                { kind: 'fdb', src: 'endpoint:AA:1', dst: 'device:ap:MASTER', attrs: { type: 'wifi' } },
+                { kind: 'fdb', src: 'endpoint:AA:2', dst: 'device:ap:MASTER', attrs: { type: 'wifi' } },
+                { kind: 'fdb', src: 'endpoint:BB:1', dst: 'device:switch-study', attrs: { bridge_port: 'Gi1/0/36' } },
+                { kind: 'fdb', src: 'endpoint:BB:2', dst: 'device:ap:MASTER', attrs: { type: 'wifi' } },
+                { kind: 'fdb', src: 'endpoint:CC:1', dst: 'device:switch-study', attrs: { bridge_port: 'Gi1/0/2' } },
+                { kind: 'fdb', src: 'endpoint:CC:2', dst: 'device:ap:MASTER', attrs: { type: 'wifi' } },
+            ];
+            JSON.stringify({
+                dualWifi: card._getSiblingNics('endpoint:AA:1', card._nodes['endpoint:AA:1']).map(x => x.id),
+                foyerDiffHw: card._getSiblingNics('endpoint:BB:1', card._nodes['endpoint:BB:1']).map(x => x.id),
+                workdfn: card._getSiblingNics('endpoint:CC:1', card._nodes['endpoint:CC:1']).map(x => x.id),
+            });
+            """
+        )
+        import json
+
+        parsed = json.loads(res)
+        self.assertEqual(parsed["dualWifi"], [])
+        self.assertEqual(parsed["foyerDiffHw"], [])
+        self.assertEqual(parsed["workdfn"], ["endpoint:CC:2"])
+
+    def test_multi_nic_overall_state_backend_and_frontend(self):
+        """jamie-workdfn with Wired=up and WiFi=down reports overall_state='up' in both topology.py and card JS without merging dual-WiFi devices."""
+        import json
+        import quickjs
+        from custom_components.snmp_network_manager.topology import (
+            compute_multi_nic_overall_states,
+        )
+
+        nodes = {
+            "device:switch-study": {"kind": "device", "attrs": {"name": "switch-study"}},
+            "device:ap:STUDY": {"kind": "device", "attrs": {"name": "AP Study", "is_ap": True}},
+            # Multi-NIC laptop: Wired up, Wi-Fi down
+            "endpoint:00:E0:4C:68:0B:29": {
+                "kind": "endpoint",
+                "attrs": {"name": "Jamie Workdfn", "ip": "10.0.12.110", "device_id": "d_snmp", "device_domain": None, "state": "up"},
+            },
+            "endpoint:44:A3:BB:96:18:56": {
+                "kind": "endpoint",
+                "attrs": {"name": "Jamie Workdfn", "ip": "10.0.12.177", "device_id": "d_unifi", "device_domain": None, "state": "down"},
+            },
+            # Two separate Wi-Fi devices with different IPs sharing room name 'Study' -> must NOT borrow up state!
+            "endpoint:68:25:DD:E3:18:A0": {
+                "kind": "endpoint",
+                "attrs": {"name": "Study", "ip": "10.0.12.101", "device_id": "d_fan", "device_domain": "tplink", "state": "up"},
+            },
+            "endpoint:80:F3:DA:8F:19:1C": {
+                "kind": "endpoint",
+                "attrs": {"name": "Study", "ip": "10.0.12.159", "device_id": "d_xs", "device_domain": "xsense", "state": "down"},
+            },
+        }
+        edges = [
+            {"kind": "fdb", "src": "endpoint:00:E0:4C:68:0B:29", "dst": "device:switch-study", "attrs": {"bridge_port": "Gi1/0/2"}},
+            {"kind": "fdb", "src": "endpoint:44:A3:BB:96:18:56", "dst": "device:ap:STUDY", "attrs": {"type": "wifi"}},
+            {"kind": "fdb", "src": "endpoint:68:25:DD:E3:18:A0", "dst": "device:ap:STUDY", "attrs": {"type": "wifi"}},
+            {"kind": "fdb", "src": "endpoint:80:F3:DA:8F:19:1C", "dst": "device:ap:STUDY", "attrs": {"type": "wifi"}},
+        ]
+
+        compute_multi_nic_overall_states(nodes, edges)
+
+        # jamie-workdfn Wi-Fi NIC keeps individual state='down' while overall_state='up'
+        self.assertEqual(nodes["endpoint:44:A3:BB:96:18:56"]["attrs"]["state"], "down")
+        self.assertEqual(nodes["endpoint:44:A3:BB:96:18:56"]["attrs"]["overall_state"], "up")
+        self.assertEqual(nodes["endpoint:00:E0:4C:68:0B:29"]["attrs"]["overall_state"], "up")
+        # Separate dual-WiFi 'Study' devices are NOT combined and keep no cross-borrowed overall_state
+        self.assertNotIn("overall_state", nodes["endpoint:80:F3:DA:8F:19:1C"]["attrs"])
+
+        # Verify card _getEffectiveNodeState matches
+        js_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "custom_components",
+                "snmp_network_manager",
+                "frontend",
+                "snmp-network-manager-card.js",
+            )
+        )
+        with open(js_path, "r", encoding="utf-8") as f:
+            src = f.read().replace("import.meta.url", '"http://localhost/card.js?v=0.1.8"')
+        ctx = quickjs.Context()
+        ctx.eval(
+            """
+            class HTMLElement { attachShadow() { return { innerHTML: '', querySelector: () => null, getElementById: () => null }; } }
+            const customElements = { _m: {}, get(k) { return this._m[k]; }, define(k, v) { this._m[k] = v; } };
+            const window = {};
+            """
+        )
+        ctx.eval(src)
+        js_res = json.loads(
+            ctx.eval(
+                f"""
+                const CardCls = customElements.get('snmp-network-manager-card');
+                const card = Object.create(CardCls.prototype);
+                card._nodes = {json.dumps(nodes)};
+                card._edges = {json.dumps(edges)};
+                JSON.stringify({{
+                    workdfnWifiEff: card._getEffectiveNodeState('endpoint:44:A3:BB:96:18:56', card._nodes['endpoint:44:A3:BB:96:18:56']),
+                    studyXsEff: card._getEffectiveNodeState('endpoint:80:F3:DA:8F:19:1C', card._nodes['endpoint:80:F3:DA:8F:19:1C'])
+                }});
+                """
+            )
+        )
+        self.assertEqual(js_res["workdfnWifiEff"], "up")
+        self.assertEqual(js_res["studyXsEff"], "down")
+
+    def test_wireless_mesh_ap_not_purged_and_clients_not_orphaned(self):
+        """Wireless mesh AP (e.g. AP Garage) learned via FDB is promoted before purge, meshed to parent AP, and retains its clients."""
+        import asyncio
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from custom_components.snmp_network_manager.topology import (
+            OID_IF_NAME,
+            OID_Q_FDB_PORT,
+            TopologyEngine,
+        )
+
+        ap_gym = MockDevice(
+            "dev_ap_gym",
+            "AP Gym",
+            connections={(mock_dr.CONNECTION_NETWORK_MAC, "d0:21:f9:1f:7e:70")},
+            manufacturer="Ubiquiti",
+            model="U7 Pro",
+        )
+        ap_garage = MockDevice(
+            "dev_ap_garage",
+            "AP Garage",
+            connections={(mock_dr.CONNECTION_NETWORK_MAC, "d0:21:f9:ff:05:04")},
+            manufacturer="Ubiquiti",
+            model="U6 Mesh",
+        )
+        self.devices["dev_ap_gym"] = ap_gym
+        self.devices["dev_ap_garage"] = ap_garage
+
+        class FakeSw:
+            host = "172.28.0.1"
+            cache = {}
+
+            async def _async_get_one(self, oid):
+                return "Dell EMC N3048EP-ON" if oid == "1.3.6.1.2.1.1.1.0" else None
+
+            async def _async_walk(self, oid):
+                if oid == OID_IF_NAME:
+                    return [(f"{OID_IF_NAME}.15", "Gi1/0/15")]
+                if oid == "1.3.6.1.2.1.17.1.4.1.2":
+                    return [("1.3.6.1.2.1.17.1.4.1.2.15", "15")]
+                if oid == OID_Q_FDB_PORT:
+                    # AP Garage learned via FDB on port 15 (initially kind="endpoint")
+                    return [(f"{OID_Q_FDB_PORT}.12.208.33.249.255.5.4", "15")]
+                return []
+
+        sw_entry = MagicMock(
+            entry_id="entry_sw",
+            title="SWITCH-BONUSCLOSET",
+            domain="snmp_switch_manager",
+            data={"host": "172.28.0.1"},
+            runtime_data=SimpleNamespace(client=FakeSw()),
+        )
+        u_client = SimpleNamespace(
+            mac="98:25:4a:2f:09:c9",
+            access_point_mac="d0:21:f9:ff:05:04",
+            is_wired=False,
+            blocked=False,
+            ip="10.0.12.161",
+            name="Deck Outlet",
+            hostname="deck-outlet",
+            last_seen=time.time(),
+            raw={"ap_mac": "d0:21:f9:ff:05:04"},
+        )
+        u_ap_garage = SimpleNamespace(
+            mac="d0:21:f9:ff:05:04",
+            raw={"mac": "d0:21:f9:ff:05:04", "uplink": {"type": "wireless", "uplink_mac": "d0:21:f9:1f:7e:70"}},
+        )
+        u_ap_gym = SimpleNamespace(
+            mac="d0:21:f9:1f:7e:70",
+            raw={"mac": "d0:21:f9:1f:7e:70", "uplink": {"type": "wire", "uplink_mac": "20:04:0f:29:ca:06"}},
+        )
+        unifi_entry = MagicMock(
+            domain="unifi",
+            options={"detection_time": 300},
+            runtime_data=SimpleNamespace(
+                api=SimpleNamespace(
+                    clients={"98:25:4a:2f:09:c9": u_client},
+                    devices={"d0:21:f9:ff:05:04": u_ap_garage, "d0:21:f9:1f:7e:70": u_ap_gym},
+                )
+            ),
+        )
+
+        self.hass.config_entries = MagicMock()
+        self.hass.config_entries.async_entries.side_effect = (
+            lambda dom: [sw_entry] if dom == "snmp_switch_manager" else ([unifi_entry] if dom == "unifi" else [])
+        )
+        self.hass.config_entries.async_get_entry.return_value = None
+        self.hass.states.async_all.return_value = []
+
+        engine = TopologyEngine(self.hass, entry_id=None)
+        with patch("custom_components.snmp_network_manager.topology.read_local_arp", return_value={}):
+            snap = asyncio.run(engine.fetch_topology())
+
+        nodes = snap["graph"]["nodes"]
+        edges = snap["graph"]["edges"]
+        # AP Garage must survive as device:ap:D021F9FF0504 and keep Deck Outlet attached (zero orphans!)
+        self.assertIn("device:ap:D021F9FF0504", nodes)
+        self.assertEqual(nodes["device:ap:D021F9FF0504"]["kind"], "device")
+        deck_edges = [e for e in edges if e.get("src") == "endpoint:98:25:4A:2F:09:C9"]
+        self.assertEqual(len(deck_edges), 1)
+        self.assertEqual(deck_edges[0]["dst"], "device:ap:D021F9FF0504")
+
 
 if __name__ == "__main__":
     unittest.main()
