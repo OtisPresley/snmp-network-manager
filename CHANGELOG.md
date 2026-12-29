@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.11] - 2026-12-29
+
+### 🐛 Fixed
+- 🗺️ **Automatic Lovelace Card Registration (`frontend.py`)**: Migrated frontend card loading from mutating `lovelace.resources` to Home Assistant's official `add_extra_js_url()` API so the topology card auto-loads reliably across both Storage and YAML Lovelace modes regardless of component load order.
+
+### ⚡ Improved
+- 🛡️ **Home Assistant 2026.8+ & HACS Strict Conformance (`topology.py`, `__init__.py`, `snmp-network-manager-card.js`, `manifest.json`)**: Migrated linked integration icons to Home Assistant's Brands Proxy (`/api/brands/integration/...` with `brands/access_token`), removed deprecated `remove_config_entry_id` mutations on foreign-owned devices, enforced executor-only `/proc/net/arp` reads, added HACS `categories` metadata, and standardized CI on the shared strict HACS conformance workflow.
+
 ## [0.1.10] - 2026-12-29
 
 ### ✨ Added
