@@ -1965,12 +1965,14 @@ class TopologyEngine:
                                 if device.name and not re.match(r'^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$', str(device.name)):
                                     nodes[endpoint_id]["attrs"]["name"] = format_friendly_name(device.name_by_user or device.name)
                                     
-                                # Sync the primary IP of the device from its HA entity states
-                                dev_entities = er.async_entries_for_device(ent_reg, device.id)
-                                primary_ip = extract_ip_from_entities(self.hass, dev_entities)
-                                if primary_ip:
-                                    nodes[endpoint_id]["attrs"]["ip"] = primary_ip
-                                    ip = primary_ip
+                                # Only fill missing IP from HA entity states (never clobber a known per-MAC ARP/UniFi IP)
+                                existing_ip = nodes[endpoint_id]["attrs"].get("ip")
+                                if not existing_ip or str(existing_ip) == "Unknown":
+                                    dev_entities = er.async_entries_for_device(ent_reg, device.id)
+                                    primary_ip = extract_ip_from_entities(self.hass, dev_entities, target_mac=mac)
+                                    if primary_ip:
+                                        nodes[endpoint_id]["attrs"]["ip"] = primary_ip
+                                        ip = primary_ip
                                     
                                 # Check if it is an AP
                                 if is_access_point_device(device):
@@ -3062,7 +3064,7 @@ class TopologyEngine:
                         for e in edges
                     )
                     other_live_nic = False
-                    if node.get("kind") == "endpoint" and not has_live_edge and attrs.get("state", "down") == "down":
+                    if node.get("kind") == "endpoint" and not has_live_edge:
                         matching_macs = {
                             normalize_mac(c_val)
                             for c_type, c_val in (getattr(matching_device, "connections", None) or ())

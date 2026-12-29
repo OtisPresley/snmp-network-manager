@@ -93,6 +93,11 @@ async def websocket_get_topology(
             
             graph = snapshot.get("graph", {})
             nodes = graph.get("nodes", {})
+            edges = graph.get("edges", [])
+            live_edge_srcs = {
+                e.get("src") for e in edges
+                if e.get("src") and not (e.get("attrs") or {}).get("is_historical")
+            }
             for node_id, node in nodes.items():
                 attrs = node.setdefault("attrs", {})
                 kind = node.get("kind")
@@ -149,13 +154,37 @@ async def websocket_get_topology(
                     if preferred_entity:
                         attrs["entity_id"] = preferred_entity.entity_id
                         
-                    # Calculate real-time state using HA registry and refined asleep/away logic
-                    attrs["state"] = resolve_device_state(hass, matching_device, dev_entities, attrs.get("state", "down"))
+                    # Calculate real-time state using HA registry and refined asleep/away logic,
+                    # but never promote an unplugged/historical NIC to "up" when another NIC on the same device is live.
+                    other_live_nic = False
+                    if kind == "endpoint" and node_id not in live_edge_srcs:
+                        matching_macs = {
+                            normalize_mac(c_val)
+                            for c_type, c_val in (getattr(matching_device, "connections", None) or ())
+                            if c_type == "mac"
+                        }
+                        for other_id, other_node in nodes.items():
+                            if other_id == node_id or other_node.get("kind") != "endpoint" or other_id not in live_edge_srcs:
+                                continue
+                            other_attrs = other_node.get("attrs") or {}
+                            other_mac = normalize_mac(other_attrs.get("mac") or "")
+                            if (
+                                other_attrs.get("device_id") == matching_device.id
+                                or (other_mac and other_mac in matching_macs)
+                            ):
+                                other_live_nic = True
+                                break
+                    if other_live_nic:
+                        attrs["state"] = "down"
+                    else:
+                        attrs["state"] = resolve_device_state(hass, matching_device, dev_entities, attrs.get("state", "down"))
                             
-                    if preferred_entity:
+                    if preferred_entity and (not attrs.get("ip") or str(attrs.get("ip")) == "Unknown"):
                         entity_state = hass.states.get(preferred_entity.entity_id)
                         if entity_state and entity_state.attributes.get("ip"):
-                            attrs["ip"] = str(entity_state.attributes["ip"])
+                            ent_mac = entity_state.attributes.get("mac") or entity_state.attributes.get("mac_address")
+                            if not ent_mac or not normalized_mac or normalize_mac(str(ent_mac)) == normalized_mac:
+                                attrs["ip"] = str(entity_state.attributes["ip"])
                                 
         except Exception as enrich_err:
             _LOGGER.error("[SNMP Network Map] Failed to enrich topology snapshot: %s", enrich_err)
