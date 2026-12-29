@@ -3055,7 +3055,38 @@ class TopologyEngine:
                         if primary_ip:
                             attrs["ip"] = primary_ip
                     dev_entities = get_all_device_entities(ent_reg, dev_reg, matching_device, include_disabled=False)
-                    attrs["state"] = resolve_device_state(self.hass, matching_device, dev_entities, attrs.get("state", "down"))
+                    # On multi-NIC devices, do not let HA entity state (e.g. a TV online over Wi-Fi)
+                    # promote an unplugged/historical NIC to "up" when another NIC on the same device is live.
+                    has_live_edge = any(
+                        e.get("src") == node_id and not e.get("attrs", {}).get("is_historical")
+                        for e in edges
+                    )
+                    other_live_nic = False
+                    if node.get("kind") == "endpoint" and not has_live_edge and attrs.get("state", "down") == "down":
+                        matching_macs = {
+                            normalize_mac(c_val)
+                            for c_type, c_val in (getattr(matching_device, "connections", None) or ())
+                            if c_type == "mac"
+                        }
+                        for other_id, other_node in merged_nodes.items():
+                            if other_id == node_id or other_node.get("kind") != "endpoint":
+                                continue
+                            other_attrs = other_node.get("attrs") or {}
+                            other_mac = normalize_mac(other_attrs.get("mac") or "")
+                            same_dev = (
+                                other_attrs.get("device_id") == matching_device.id
+                                or (other_mac and other_mac in matching_macs)
+                            )
+                            if same_dev and any(
+                                e.get("src") == other_id and not e.get("attrs", {}).get("is_historical")
+                                for e in edges
+                            ):
+                                other_live_nic = True
+                                break
+                    if other_live_nic:
+                        attrs["state"] = "down"
+                    else:
+                        attrs["state"] = resolve_device_state(self.hass, matching_device, dev_entities, attrs.get("state", "down"))
                 elif node.get("kind") == "endpoint" and mac_key and attrs.get("device_id"):
                     # Self-heal previously cross-bound multi-NIC endpoints whose persisted device_id belongs to another MAC
                     prev_dev = dev_reg.async_get(attrs["device_id"])

@@ -1967,6 +1967,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
     let parentName = 'Unknown';
     let portName = 'Unknown';
     let type = '';
+    let isHistorical = false;
     this._edges.forEach(edge => {
       if (edge.src === edge.dst) return;
       if (edge.dst === nodeId && edge.kind === 'lldp') {
@@ -1974,14 +1975,16 @@ class SnmpNetworkManagerCard extends HTMLElement {
         if (parent) parentName = parent.attrs?.name || 'Unknown';
         portName = edge.attrs?.local_port || edge.attrs?.port_name || edge.attrs?.bridge_port || 'Unknown';
         type = edge.attrs?.type || type;
+        isHistorical = Boolean(edge.attrs?.is_historical);
       } else if (edge.src === nodeId && edge.kind === 'fdb') {
         const parent = this._nodes[edge.dst];
         if (parent) parentName = parent.attrs?.name || 'Unknown';
         portName = edge.attrs?.bridge_port || 'Unknown';
         type = edge.attrs?.type || type;
+        isHistorical = Boolean(edge.attrs?.is_historical);
       }
     });
-    return { parentName, portName, type };
+    return { parentName, portName, type, isHistorical };
   }
 
   _isWifiEndpoint(nodeId, node, conn = null) {
@@ -2165,18 +2168,24 @@ class SnmpNetworkManagerCard extends HTMLElement {
 
     let parentName = 'Unknown';
     let portName = 'Unknown';
+    let portIsHistorical = false;
     this._edges.forEach(edge => {
       if (edge.src === edge.dst) return; // Skip self-loops
       if (edge.dst === nodeId && edge.kind === 'lldp') {
         const parent = this._nodes[edge.src];
         if (parent) parentName = parent.attrs?.name || 'Unknown';
         portName = edge.attrs?.local_port || edge.attrs?.port_name || edge.attrs?.bridge_port || 'Unknown';
+        portIsHistorical = Boolean(edge.attrs?.is_historical);
       } else if (edge.src === nodeId && edge.kind === 'fdb') {
         const parent = this._nodes[edge.dst];
         if (parent) parentName = parent.attrs?.name || 'Unknown';
         portName = edge.attrs?.bridge_port || 'Unknown';
+        portIsHistorical = Boolean(edge.attrs?.is_historical);
       }
     });
+    if (portIsHistorical && parentName !== 'Unknown') {
+      parentName = `Last seen: ${parentName}`;
+    }
 
     // Multi-NIC grouping (wired + wireless / multiple MACs)
     const stateRank = { up: 4, asleep: 3, away: 2, down: 1 };
@@ -2206,7 +2215,7 @@ class SnmpNetworkManagerCard extends HTMLElement {
           <code style="flex: 1; min-width: 130px;">${escapeHtml(n.node.attrs?.mac || 'Unknown')}</code>
           <span>${escapeHtml(n.node.attrs?.ip || 'Unknown')}</span>
           <span class="details-badge ${escapeHtml(nClass)}" style="padding: 2px 6px; font-size: 0.7rem;">${escapeHtml(nLabel)}</span>
-          <span style="flex-basis: 100%; color: var(--secondary-text-color); font-size: 0.8rem;">${escapeHtml(n.conn.parentName)} - ${escapeHtml(n.conn.portName)}</span>
+          <span style="flex-basis: 100%; color: var(--secondary-text-color); font-size: 0.8rem;">${n.conn.isHistorical ? 'Last seen: ' : ''}${escapeHtml(n.conn.parentName)} - ${escapeHtml(n.conn.portName)}</span>
           ${n.current
             ? '<span style="font-size: 0.75rem; color: var(--primary-color);">Viewing</span>'
             : `<button class="btn-view-nic" data-nic-index="${idx}" style="background: var(--primary-color); color: var(--text-primary-color); border: none; border-radius: 4px; padding: 2px 8px; font-size: 0.75rem; cursor: pointer;">View</button>`}
