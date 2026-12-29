@@ -5,7 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.8] - 2026-12-22
+## [0.1.8] - 2026-12-29
+
+### ⚡ Improved
+- 🏷️ **Single-Source Version Resolution (`frontend.py`, `snmp-network-manager-card.js`)**: Derived the frontend cache-busting fallback version directly from `manifest.json` and read the card bundle console version dynamically from `import.meta.url` (`?v=`), eliminating duplicate hardcoded version strings.
 
 ### 🐛 Fixed
 - 📡 **Device Tracker `home` / `not_home` State Reporting (`device_tracker.py`)**: Subclassed `ScannerEntity` instead of `TrackerEntity` so `is_connected` drives `home` / `not_home` states instead of reporting `unknown`, preserved existing `{entry_id}_tracker_{mac}` unique IDs, enabled state by default, `device_info`, and `extra_state_attributes`, exposed `mac_address` and `ip_address`, and seeded initial tracker state from the cached snapshot.

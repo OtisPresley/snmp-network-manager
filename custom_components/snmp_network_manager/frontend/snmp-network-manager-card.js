@@ -18,10 +18,18 @@ function safeDimension(value, fallback) {
   return (Number.isFinite(num) && num > 0) ? num : fallback;
 }
 
+const CARD_VERSION = (() => {
+  try {
+    return new URL(import.meta.url).searchParams.get("v") || "unknown";
+  } catch {
+    return "unknown";
+  }
+})();
+
 class SnmpNetworkManagerCard extends HTMLElement {
   constructor() {
     super();
-    console.log("%c[SNMP Network Map] %cInitializing card bundle - Version 0.1.7", "color: #ff9800; font-weight: bold;", "color: default;");
+    console.log(`%c[SNMP Network Map] %cInitializing card bundle - Version ${CARD_VERSION}`, "color: #ff9800; font-weight: bold;", "color: default;");
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._config = null;

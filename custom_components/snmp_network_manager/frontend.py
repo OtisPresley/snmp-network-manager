@@ -1,3 +1,4 @@
+import json
 import logging
 from pathlib import Path
 
@@ -14,6 +15,13 @@ _LOGGER = logging.getLogger(__name__)
 
 URL_BASE = "/snmp-network-manager-frontend"
 CARD_FILENAME = "snmp-network-manager-card.js"
+
+
+def _read_manifest_version() -> str:
+    """Read integration version directly from manifest.json as a fallback."""
+    manifest_path = Path(__file__).parent / "manifest.json"
+    with manifest_path.open("r", encoding="utf-8") as handle:
+        return str(json.load(handle).get("version") or "0.0.0")
 
 
 async def async_register_frontend(hass: HomeAssistant) -> None:
@@ -76,10 +84,14 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
         from .const import DOMAIN
 
         integration = await async_get_integration(hass, DOMAIN)
-        version = integration.version
+        version = str(integration.version)
     except Exception as err:
-        _LOGGER.warning("Could not retrieve integration version: %s", err)
-        version = "0.1.7"
+        _LOGGER.warning("Could not retrieve integration version via loader: %s", err)
+        try:
+            version = await hass.async_add_executor_job(_read_manifest_version)
+        except Exception as manifest_err:
+            _LOGGER.warning("Could not read version from manifest.json: %s", manifest_err)
+            version = "0.0.0"
 
     url = f"{URL_BASE}/{CARD_FILENAME}?v={version}"
 
