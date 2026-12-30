@@ -41,7 +41,7 @@ SNMP Network Manager discovers, correlates, and visualizes your physical and wir
 ---
 
 <div align="center">
-  <img width="900" alt="image" src="https://github.com/user-attachments/assets/8d53635c-f089-410b-9790-52131ae2b415" />
+  <img width="850" alt="SNMP Network Manager interactive topology map" src="https://raw.githubusercontent.com/wiki/OtisPresley/snmp-switch-manager/images/nm-topology-force.png" />
 </div>
 
 ---
