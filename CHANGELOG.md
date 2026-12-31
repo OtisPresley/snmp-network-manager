@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-31
+
+### 🐛 Fixed
+- 🗺️ **LLDP AP Edge Remapping on Discovery Merge (`topology.py`, `tests/test_correlation.py`)**: Rewrote edge `src`/`dst` endpoints when a newly discovered LLDP node merges into an existing canonical stored node ID (e.g., `device:ap:<mac>`) and deduplicated remapped edges preferring live edges over historical ones, preventing orphaned Access Points.
+- 🧹 **Superseded Historical LLDP Edge Pruning (`topology.py`, `tests/test_correlation.py`)**: Tracked live `(switch, bridge_port)` LLDP neighbors per poll and skipped restoring stale historical LLDP edges on those same ports so swapped or moved hardware does not leave ghost links behind.
+- 📡 **FDB-Only AP Uplink Preservation (`topology.py`)**: Reparented live wired FDB edges onto canonical AP nodes when an AP has no LLDP uplink before purging duplicate infrastructure endpoint nodes in Step 5.7, preventing floating/unconnected APs on switches without LLDP.
+- 🏷️ **Generic Placeholder Name Correlation & Enrichment (`topology.py`, `tests/test_correlation.py`)**: Added `is_generic_placeholder_name()` so raw MAC/IP placeholder names no longer trigger roaming-device name mismatch vetoes during MAC correlation, upgrade cleanly to real UniFi client names, and never overwrite friendly names during HA device enrichment.
+- 🔗 **Hardware Integration Device Preference (`topology.py`, `tests/test_correlation.py`)**: Updated `get_primary_device()` to prefer hardware integration devices (`is_hardware_integration_device()`) over `snmp_network_manager` tracker devices when multiple HA device registry entries share a MAC address.
+
+---
+
 ## [0.1.11] - 2026-12-29
 
 ### 🐛 Fixed

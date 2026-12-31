@@ -104,6 +104,8 @@ sys.modules['homeassistant.helpers.entity_platform'] = ha_helpers_ep
 from custom_components.snmp_network_manager.topology import (  # noqa: E402
     find_correlated_device,
     get_all_device_entities,
+    get_primary_device,
+    is_generic_placeholder_name,
     resolve_device_state,
 )
 
@@ -1476,6 +1478,160 @@ class TestCorrelation(unittest.TestCase):
         deck_edges = [e for e in edges if e.get("src") == "endpoint:98:25:4A:2F:09:C9"]
         self.assertEqual(len(deck_edges), 1)
         self.assertEqual(deck_edges[0]["dst"], "device:ap:D021F9FF0504")
+
+    def test_is_generic_placeholder_name(self):
+        self.assertTrue(is_generic_placeholder_name(None))
+        self.assertTrue(is_generic_placeholder_name(""))
+        self.assertTrue(is_generic_placeholder_name("02:00:00:00:02:01"))
+        self.assertTrue(is_generic_placeholder_name("02-00-00-00-02-06"))
+        self.assertTrue(is_generic_placeholder_name("10.250.1.50"))
+        self.assertFalse(is_generic_placeholder_name("Lab Laptop"))
+        self.assertFalse(is_generic_placeholder_name("Lab Streamer"))
+
+    def test_find_correlated_device_generic_mac_name_matches_roaming_device(self):
+        laptop = MockDevice("dev_laptop", "Lab Laptop", connections={("mac", "02:00:00:00:02:01")})
+        self.devices["dev_laptop"] = laptop
+
+        res = find_correlated_device(self.hass, "02:00:00:00:02:01", "10.250.1.50", "02:00:00:00:02:01")
+        self.assertEqual(res, laptop)
+
+    def test_get_primary_device_prefers_hardware_over_snmp_tracker_device(self):
+        snm_dev = MockDevice(
+            "dev_snm",
+            "02:00:00:00:02:06",
+            connections={(mock_dr.CONNECTION_NETWORK_MAC, "02:00:00:00:02:06")},
+            identifiers={("snmp_network_manager", "02:00:00:00:02:06")},
+        )
+        hw_dev = MockDevice(
+            "dev_hw",
+            "Lab Streamer",
+            connections={(mock_dr.CONNECTION_NETWORK_MAC, "02:00:00:00:02:06")},
+            identifiers=set(),
+        )
+        self.devices["dev_snm"] = snm_dev
+        self.devices["dev_hw"] = hw_dev
+        self.entities["device_tracker.02_00_00_00_02_06"] = MockEntity(
+            "device_tracker.02_00_00_00_02_06",
+            "dev_snm",
+            "snmp_network_manager",
+            "02:00:00:00:02:06",
+        )
+
+        self.assertEqual(get_primary_device(self.dev_reg, self.ent_reg, snm_dev), hw_dev)
+
+    def test_lldp_remaps_to_stored_ap_and_drops_superseded_historical_lldp(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from custom_components.snmp_network_manager.topology import (
+            OID_IF_NAME,
+            OID_LLDP_LOC_PORT_ID,
+            OID_LLDP_REM_CHASSIS_ID,
+            OID_LLDP_REM_SYS_CAP_ENABLED,
+            OID_LLDP_REM_SYS_NAME,
+            TopologyEngine,
+        )
+
+        ap_dev = MockDevice(
+            "dev_ap_main",
+            "Lab AP Main",
+            connections={("mac", "02:00:00:00:01:01")},
+            manufacturer="Ubiquiti Networks",
+            model="U6PRO",
+        )
+        self.devices["dev_ap_main"] = ap_dev
+
+        class FakeSw:
+            host = "172.29.0.100"
+            cache = {}
+
+            async def _async_get_one(self, oid):
+                return "Dell EMC N3048EP-ON" if oid == "1.3.6.1.2.1.1.1.0" else None
+
+            async def _async_walk(self, oid):
+                if oid == OID_IF_NAME:
+                    return [(f"{OID_IF_NAME}.1", "Gi1/0/1")]
+                if oid == "1.3.6.1.2.1.17.1.4.1.2":
+                    return [("1.3.6.1.2.1.17.1.4.1.2.1", "1")]
+                if oid == OID_LLDP_LOC_PORT_ID:
+                    return [(f"{OID_LLDP_LOC_PORT_ID}.1", "Gi1/0/1")]
+                if oid == OID_LLDP_REM_CHASSIS_ID:
+                    return [(f"{OID_LLDP_REM_CHASSIS_ID}.100.1.1", b"\x02\x00\x00\x00\x01\x01")]
+                if oid == OID_LLDP_REM_SYS_NAME:
+                    return [(f"{OID_LLDP_REM_SYS_NAME}.100.1.1", "Lab AP Main")]
+                if oid == OID_LLDP_REM_SYS_CAP_ENABLED:
+                    return [(f"{OID_LLDP_REM_SYS_CAP_ENABLED}.100.1.1", b"\x30\x00")]
+                return []
+
+        sw_entry = MagicMock(
+            entry_id="entry_sw",
+            title="48-Port Managed PoE Switch",
+            domain="snmp_switch_manager",
+            data={"host": "172.29.0.100"},
+            runtime_data=SimpleNamespace(client=FakeSw()),
+        )
+        self.hass.config_entries = MagicMock()
+        self.hass.config_entries.async_entries.side_effect = (
+            lambda dom: [sw_entry] if dom == "snmp_switch_manager" else []
+        )
+        self.hass.config_entries.async_get_entry.return_value = None
+        self.hass.states.async_all.return_value = []
+
+        stored = {
+            "nodes": {
+                "device:ap:020000000101": {
+                    "kind": "device",
+                    "attrs": {
+                        "mac": "02:00:00:00:01:01",
+                        "name": "Lab AP Main",
+                        "is_ap": True,
+                        "state": "up",
+                    },
+                },
+                "device:lab-gateway": {
+                    "kind": "device",
+                    "attrs": {
+                        "mac": "02:00:00:00:99:01",
+                        "name": "lab-gateway",
+                        "state": "down",
+                    },
+                },
+            },
+            "last_snapshot": {
+                "graph": {
+                    "edges": [
+                        {
+                            "kind": "lldp",
+                            "src": "device:48-Port Managed PoE Switch",
+                            "dst": "device:lab-gateway",
+                            "attrs": {"bridge_port": "Gi1/0/1", "port_name": "Gi1/0/1"},
+                        }
+                    ]
+                }
+            },
+        }
+
+        engine = TopologyEngine(self.hass, entry_id=None)
+
+        async def _load():
+            return stored
+
+        engine.store.async_load = _load
+        with patch("custom_components.snmp_network_manager.topology.read_local_arp", return_value={}):
+            snap = asyncio.run(engine.fetch_topology())
+
+        edges = snap["graph"]["edges"]
+        ap_edges = [
+            e
+            for e in edges
+            if e.get("src") == "device:48-Port Managed PoE Switch"
+            and e.get("dst") == "device:ap:020000000101"
+        ]
+        gw_edges = [e for e in edges if e.get("dst") == "device:lab-gateway"]
+        self.assertEqual(len(ap_edges), 1)
+        self.assertEqual(ap_edges[0]["attrs"]["bridge_port"], "Gi1/0/1")
+        self.assertEqual(gw_edges, [])
 
 
 if __name__ == "__main__":

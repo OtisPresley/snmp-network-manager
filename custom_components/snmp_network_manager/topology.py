@@ -226,6 +226,19 @@ def is_ip_address(s: str) -> bool:
         return False
     return bool(re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', s.strip()))
 
+_MAC_NAME_RE = re.compile(r"^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$")
+
+
+def is_generic_placeholder_name(val: str | None) -> bool:
+    """Return True if val is empty, a raw MAC address, or an IP address."""
+    if not val:
+        return True
+    s = str(val).strip()
+    if not s:
+        return True
+    return bool(_MAC_NAME_RE.match(s)) or is_ip_address(s) or s in ("10", "192")
+
+
 def to_bytes(val) -> bytes:
     """Safely convert any type to bytes for MAC address parsing in Python 3."""
     if val is None:
@@ -446,14 +459,16 @@ def get_primary_device(dev_reg, ent_reg, dev):
     comp_devices = get_composite_devices(dev_reg, dev)
     if len(comp_devices) <= 1:
         return dev
+    hw_candidates = [d for d in comp_devices if is_hardware_integration_device(d)]
+    candidates = hw_candidates if hw_candidates else comp_devices
     # 1. Prefer device matching composite_primary_config_entry
     primary_config_entry = getattr(dev, "composite_primary_config_entry", None)
     if primary_config_entry:
-        for d in comp_devices:
+        for d in candidates:
             if primary_config_entry in get_device_config_entry_ids(d):
                 return d
     # 2. Prefer device with the most non-disabled entities
-    best_dev = dev
+    best_dev = dev if dev in candidates else candidates[0]
     best_count = 0
     if ent_reg:
         def _get_entries(d_id):
@@ -462,8 +477,8 @@ def get_primary_device(dev_reg, ent_reg, dev):
             if hasattr(ent_reg, "async_entries_for_device"):
                 return ent_reg.async_entries_for_device(d_id, include_disabled_entities=False)
             return []
-        best_count = len(_get_entries(dev.id))
-        for d in comp_devices:
+        best_count = len(_get_entries(best_dev.id))
+        for d in candidates:
             count = len(_get_entries(d.id))
             if count > best_count:
                 best_dev = d
@@ -671,7 +686,7 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
                 if len(conn) > 1 and conn[1] is not None and normalize_mac(conn[1]) == normalized_mac:
                     if is_hardware_integration_device(dev):
                         # Check name compatibility to prevent incorrect merges of roaming adapters
-                        if name and dev.name:
+                        if name and dev.name and not is_generic_placeholder_name(name):
                             n1 = normalize_name(name)
                             n2 = normalize_name(dev.name)
                             # Only enforce name check for personal roaming devices (laptops, phones, tablets, etc.)
@@ -684,7 +699,7 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
                 if len(ident) > 1 and ident[1] is not None and normalize_mac(ident[1]) == normalized_mac:
                     if is_hardware_integration_device(dev):
                         # Check name compatibility to prevent incorrect merges of roaming adapters
-                        if name and dev.name:
+                        if name and dev.name and not is_generic_placeholder_name(name):
                             n1 = normalize_name(name)
                             n2 = normalize_name(dev.name)
                             # Only enforce name check for personal roaming devices (laptops, phones, tablets, etc.)
@@ -704,7 +719,7 @@ def find_correlated_device(hass: HomeAssistant, mac: str, ip: str, name: str):
                         dev = dev_reg.async_get(entity.device_id)
                         if dev and is_hardware_integration_device(dev):
                             # Check name compatibility to prevent incorrect merges of roaming adapters
-                            if name and dev.name:
+                            if name and dev.name and not is_generic_placeholder_name(name):
                                 n1 = normalize_name(name)
                                 n2 = normalize_name(dev.name)
                                 # Only enforce name check for personal roaming devices (laptops, phones, tablets, etc.)
@@ -2152,13 +2167,22 @@ class TopologyEngine:
         
         # Track which endpoints have newly discovered edges in this active poll
         endpoints_with_new_edges = set()
+        live_lldp_ports: set[tuple[str, str]] = set()
         for edge in edges:
             if edge.get("kind") == "fdb" and edge.get("src"):
                 endpoints_with_new_edges.add(edge["src"])
+            elif edge.get("kind") == "lldp" and edge.get("src"):
+                bp = str(edge.get("attrs", {}).get("bridge_port") or "").strip().lower()
+                if bp:
+                    live_lldp_ports.add((edge["src"], bp))
 
         # Keep connecting lines for nodes that weren't seen in this poll, avoiding duplicates
         for s_edge in stored_edges:
             if s_edge.get("src") and s_edge.get("dst"):
+                if s_edge.get("kind") == "lldp":
+                    bp = str(s_edge.get("attrs", {}).get("bridge_port") or "").strip().lower()
+                    if bp and (s_edge["src"], bp) in live_lldp_ports:
+                        continue
                 # If this is an FDB edge, and we already found a new edge for this endpoint in this poll,
                 # skip restoring the stale historical edge (unless it is a historical WiFi edge)!
                 if s_edge.get("kind") == "fdb":
@@ -2334,11 +2358,30 @@ class TopologyEngine:
                         existing_node["attrs"][k] = v
                 if node.get("kind") == "device" and existing_node.get("kind") != "device":
                     existing_node["kind"] = "device"
+                if existing_nid != node_id:
+                    for edge in edges:
+                        if edge.get("src") == node_id:
+                            edge["src"] = existing_nid
+                        if edge.get("dst") == node_id:
+                            edge["dst"] = existing_nid
             else:
                 merged_nodes[node_id] = {
                     **node,
                     "attrs": {**node.get("attrs", {}), "state": "up"}
                 }
+
+        # Deduplicate edges after discovery node remapping, preferring live edges over historical
+        remapped_edges_by_sig: dict[tuple[str, str, str], dict] = {}
+        for edge in edges:
+            if "src" in edge and "dst" in edge:
+                sig = (edge["src"], edge["dst"], edge.get("kind", ""))
+                prev = remapped_edges_by_sig.get(sig)
+                if prev is None or (
+                    prev.get("attrs", {}).get("is_historical")
+                    and not edge.get("attrs", {}).get("is_historical")
+                ):
+                    remapped_edges_by_sig[sig] = edge
+        edges = list(remapped_edges_by_sig.values())
             
         # Delete switch interface MACs from merged_nodes and edges (endpoints only — never infrastructure devices)
         for nid in list(merged_nodes.keys()):
@@ -2509,6 +2552,12 @@ class TopologyEngine:
                     c_attrs["state"] = "up"
                     if client_ip_val and (not c_attrs.get("ip") or c_attrs.get("ip") == "Unknown"):
                         c_attrs["ip"] = client_ip_val
+                    if (
+                        client_name_val
+                        and not is_generic_placeholder_name(client_name_val)
+                        and is_generic_placeholder_name(c_attrs.get("name"))
+                    ):
+                        c_attrs["name"] = format_friendly_name(client_name_val)
 
                 active_macs.add(clean_c_mac)
                 active_macs.add(formatted_mac)
@@ -2852,11 +2901,15 @@ class TopologyEngine:
 
         # 5.7 Infrastructure Endpoint Purge: Ensure no AP or Switch MAC ever exists as a duplicate endpoint
         infra_macs_all = set()
+        ap_mac_to_nid = {}
         for nid, node in merged_nodes.items():
             if node.get("kind") == "device" or node.get("attrs", {}).get("is_gateway"):
                 m = node.get("attrs", {}).get("mac")
                 if m:
-                    infra_macs_all.add(normalize_mac(m))
+                    nm = normalize_mac(m)
+                    infra_macs_all.add(nm)
+                    if node.get("attrs", {}).get("is_ap"):
+                        ap_mac_to_nid[nm] = nid
         for nid in list(merged_nodes.keys()):
             node = merged_nodes[nid]
             if node.get("kind") == "endpoint" and not node.get("attrs", {}).get("is_ap"):
@@ -2864,6 +2917,23 @@ class TopologyEngine:
                 name = normalize_name(node.get("attrs", {}).get("name", ""))
                 is_infra = (m and m in infra_macs_all) or (name and (name.startswith("ap") or name.startswith("switch") or "gateway" in name))
                 if is_infra:
+                    if m and m in ap_mac_to_nid:
+                        canonical_ap_nid = ap_mac_to_nid[m]
+                        has_uplink = any(
+                            (e.get("kind") == "lldp" and e.get("dst") == canonical_ap_nid)
+                            or (e.get("kind") == "fdb" and e.get("src") == canonical_ap_nid)
+                            for e in edges
+                        )
+                        if not has_uplink:
+                            for e in edges:
+                                if (
+                                    e.get("kind") == "fdb"
+                                    and e.get("src") == nid
+                                    and e.get("dst") != canonical_ap_nid
+                                    and not e.get("attrs", {}).get("is_historical")
+                                    and e.get("attrs", {}).get("type") != "wifi"
+                                ):
+                                    e["src"] = canonical_ap_nid
                     _LOGGER.info("Purging duplicate endpoint node %s (%s) representing infrastructure device", nid, node.get("attrs", {}).get("name"))
                     del merged_nodes[nid]
                     edges = [e for e in edges if e.get("src") != nid and e.get("dst") != nid]
@@ -3008,7 +3078,10 @@ class TopologyEngine:
                 if matching_device:
                     if matching_device.name_by_user:
                         attrs["name"] = format_friendly_name(matching_device.name_by_user)
-                    elif matching_device.name:
+                    elif matching_device.name and (
+                        not is_generic_placeholder_name(matching_device.name)
+                        or is_generic_placeholder_name(attrs.get("name"))
+                    ):
                         attrs["name"] = format_friendly_name(matching_device.name)
                     attrs["device_id"] = matching_device.id
 

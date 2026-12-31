@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 from pathlib import Path
 import sys
 import types
@@ -128,10 +129,13 @@ def test_async_register_frontend_falls_back_to_manifest_version() -> None:
 
         asyncio.run(frontend_mod.async_register_frontend(hass))
 
+        expected_version = json.loads(
+            (COMPONENT_DIR / "manifest.json").read_text(encoding="utf-8")
+        )["version"]
         hass.http.async_register_static_paths.assert_awaited_once()
         add_extra_js_url.assert_called_once_with(
             hass,
-            "/snmp-network-manager-frontend/snmp-network-manager-card.js?v=0.1.11",
+            f"/snmp-network-manager-frontend/snmp-network-manager-card.js?v={expected_version}",
         )
         assert any(
             call.args and call.args[0] is frontend_mod._read_manifest_version
